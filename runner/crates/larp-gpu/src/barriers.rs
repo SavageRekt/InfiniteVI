@@ -1782,14 +1782,32 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("LARP_TRANSITION_RUNS"));
     let runs = transition_runs(textures, enabled);
+    let saved_tex = textures.len().saturating_sub(runs.len()) as u64;
+    // Coalesce consecutive identical global barriers to eliminate redundant GPU pipeline flushes.
+    let mut coalesced_globals: smallvec::SmallVec<[Global; 4]> = smallvec::SmallVec::new();
+    if infinite_core::config().enable_barrier_coalescing && globals.len() > 1 {
+        for &g in globals {
+            if let Some(last) = coalesced_globals.last_mut()
+                && last.sync == g.sync
+            {
+                last.access[0] |= g.access[0];
+                last.access[1] |= g.access[1];
+                continue;
+            }
+            coalesced_globals.push(g);
+        }
+    }
+    let globals_slice: &[Global] = if coalesced_globals.is_empty() { globals } else { &coalesced_globals };
+    let saved_glob = globals.len().saturating_sub(globals_slice.len()) as u64;
+    infinite_core::batching::record_barriers_coalesced(saved_tex + saved_glob);
     let textures = runs.as_ref();
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
-    if !globals.is_empty() {
+    if !globals_slice.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            NumBarriers: globals_slice.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals_slice.as_ptr().cast() },
         };
         count += 1;
     }

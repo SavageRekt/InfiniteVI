@@ -116,6 +116,18 @@ pub fn coalesce_indirect_calls(calls: &[IndirectCall]) -> Vec<IndirectCall> {
     out
 }
 
+pub fn record_barriers_coalesced(saved: u64) {
+    if saved > 0 {
+        BARRIERS_SAVED_SECOND.fetch_add(saved, Relaxed);
+    }
+}
+
+pub fn record_indirect_merged(saved: u64) {
+    if saved > 0 {
+        INDIRECT_MERGED_SECOND.fetch_add(saved, Relaxed);
+    }
+}
+
 pub fn take_telemetry_counts() -> (u32, u32) {
     let b = BARRIERS_SAVED_SECOND.swap(0, Relaxed).min(u64::from(u32::MAX)) as u32;
     let i = INDIRECT_MERGED_SECOND.swap(0, Relaxed).min(u64::from(u32::MAX)) as u32;

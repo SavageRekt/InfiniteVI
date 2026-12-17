@@ -1529,7 +1529,74 @@ impl LauncherApp {
                                 .color(pal.success),
                             );
                         }
-                        if !self.telemetry.samples.is_empty() {
+                        // Infinite-IPC Live Telemetry & Crash Doctor card (works natively on Windows & Linux/Proton).
+        let data_dir = self.config.install_dir.join("data");
+        let live_ipc = crate::ipc::read_live_telemetry(&data_dir);
+        let crash_rep = crate::ipc::read_crash_report(&data_dir);
+        if let Some(ref snap) = live_ipc {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Infinite Live IPC").size(13.5).color(pal.text));
+                    let parity_lbl = match snap.parity_mode() {
+                        2 => "1:1 Xbox",
+                        1 => "Balanced",
+                        _ => "Perf+",
+                    };
+                    let p1_fps = if snap.p99_ms > 0.1 { 1000.0 / snap.p99_ms } else { snap.fps };
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} fps ({:.1} ms)  •  1% Low {:.1} fps  •  Max {:.1} ms  •  VRAM {}/{} MB (P{})  •  BLAS -{} MB  •  Barriers -{}  •  VKD3D 3.2+: {}  •  {}",
+                            snap.fps,
+                            snap.frame_ms,
+                            p1_fps,
+                            snap.max_ms,
+                            snap.vram_used_mb,
+                            snap.vram_budget_mb,
+                            snap.vram_pressure(),
+                            snap.blas_compacted_mb,
+                            snap.barriers_coalesced,
+                            if snap.vkd3d_fast_path() { "ON" } else { "OFF" },
+                            parity_lbl,
+                        ))
+                        .size(12.0)
+                        .color(pal.accent_b),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if pill(ui, "Live: Perf+", snap.parity_mode() == 0, pal).clicked() {
+                        let _ = crate::ipc::write_live_control(
+                            &data_dir,
+                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(0), ..Default::default() },
+                        );
+                    }
+                    if pill(ui, "Live: 1:1 Xbox", snap.parity_mode() == 2, pal).clicked() {
+                        let _ = crate::ipc::write_live_control(
+                            &data_dir,
+                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(2), ..Default::default() },
+                        );
+                    }
+                });
+            });
+        }
+        if let Some(ref rep) = crash_rep {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Crash & Hitch Doctor: {} ({:.1} ms @ frame {}, cause: {}, VRAM {}/{} MB, PSOs pending: {})",
+                        rep.kind, rep.spike_ms, rep.frame_index, rep.cause, rep.vram_used_mb, rep.vram_budget_mb, rep.pso_pending
+                    ))
+                    .size(12.5)
+                    .color(pal.warning),
+                );
+                ui.label(RichText::new(format!("Fix: {}  —  {}", rep.remediation, rep.detail)).size(12.0).color(pal.muted));
+            });
+        }
+        if !self.telemetry.samples.is_empty() {
                             ui.label(
                                 RichText::new(format!(
                                     "Last session telemetry: {:.1} avg FPS  •  {:.1} 1% low  •  ({} samples)",
@@ -3258,6 +3325,73 @@ impl LauncherApp {
                 }
             });
         });
+        // Infinite-IPC Live Telemetry & Crash Doctor card (works natively on Windows & Linux/Proton).
+        let data_dir = self.config.install_dir.join("data");
+        let live_ipc = crate::ipc::read_live_telemetry(&data_dir);
+        let crash_rep = crate::ipc::read_crash_report(&data_dir);
+        if let Some(ref snap) = live_ipc {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Infinite Live IPC").size(13.5).color(pal.text));
+                    let parity_lbl = match snap.parity_mode() {
+                        2 => "1:1 Xbox",
+                        1 => "Balanced",
+                        _ => "Perf+",
+                    };
+                    let p1_fps = if snap.p99_ms > 0.1 { 1000.0 / snap.p99_ms } else { snap.fps };
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} fps ({:.1} ms)  •  1% Low {:.1} fps  •  Max {:.1} ms  •  VRAM {}/{} MB (P{})  •  BLAS -{} MB  •  Barriers -{}  •  VKD3D 3.2+: {}  •  {}",
+                            snap.fps,
+                            snap.frame_ms,
+                            p1_fps,
+                            snap.max_ms,
+                            snap.vram_used_mb,
+                            snap.vram_budget_mb,
+                            snap.vram_pressure(),
+                            snap.blas_compacted_mb,
+                            snap.barriers_coalesced,
+                            if snap.vkd3d_fast_path() { "ON" } else { "OFF" },
+                            parity_lbl,
+                        ))
+                        .size(12.0)
+                        .color(pal.accent_b),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if pill(ui, "Live: Perf+", snap.parity_mode() == 0, pal).clicked() {
+                        let _ = crate::ipc::write_live_control(
+                            &data_dir,
+                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(0), ..Default::default() },
+                        );
+                    }
+                    if pill(ui, "Live: 1:1 Xbox", snap.parity_mode() == 2, pal).clicked() {
+                        let _ = crate::ipc::write_live_control(
+                            &data_dir,
+                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(2), ..Default::default() },
+                        );
+                    }
+                });
+            });
+        }
+        if let Some(ref rep) = crash_rep {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Crash & Hitch Doctor: {} ({:.1} ms @ frame {}, cause: {}, VRAM {}/{} MB, PSOs pending: {})",
+                        rep.kind, rep.spike_ms, rep.frame_index, rep.cause, rep.vram_used_mb, rep.vram_budget_mb, rep.pso_pending
+                    ))
+                    .size(12.5)
+                    .color(pal.warning),
+                );
+                ui.label(RichText::new(format!("Fix: {}  —  {}", rep.remediation, rep.detail)).size(12.0).color(pal.muted));
+            });
+        }
         if !self.telemetry.samples.is_empty() {
             ui.add_space(6.0);
             card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {

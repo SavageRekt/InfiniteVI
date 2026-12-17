@@ -3715,6 +3715,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         l.hold(Box::new(access));
         let how = if compact.is_some() {
+            infinite_core::rt_policy::record_compaction_savings(from.size, size);
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
@@ -5031,6 +5032,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let geom_sig = job.geom_sig;
             let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
             let updating = flags & PERFORM_UPDATE != 0;
+            if updating {
+                infinite_core::rt_policy::record_in_place_update();
+            }
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }

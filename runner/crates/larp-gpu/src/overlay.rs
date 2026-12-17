@@ -537,6 +537,22 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
 }
 
+/// Converts an `infinite_ui::Surface` (RGBA8888) into an overlay [`Picture`]
+/// so Infinite's indestructible F10 Studio and F9 Telemetry HUD upload through
+/// D3D12 `CopyTextureRegion` with automatic SDR/HDR PQ encoding.
+pub(crate) fn picture_from_infinite(surface: &infinite_ui::Surface) -> Picture {
+    let pixels = surface
+        .rgba
+        .chunks_exact(4)
+        .map(|px| [px[0], px[1], px[2]])
+        .collect();
+    Picture {
+        width: surface.width,
+        height: surface.height,
+        pixels,
+    }
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
