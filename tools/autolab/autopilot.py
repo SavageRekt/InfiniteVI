@@ -107,16 +107,20 @@ def read_ipc_snapshot(ipc_dir: Path) -> dict | None:
     }
 
 
-def latest_draws_per_frame(runner_log: Path) -> int:
+def latest_render_stats(runner_log: Path) -> tuple[int, int]:
+    """Returns (draws_per_frame, dropped_without_pipeline) from the latest runner log line."""
     if not runner_log.is_file():
-        return 0
+        return (0, 0)
     try:
         data = runner_log.read_bytes()
         tail = data[-16384:].decode("utf-8", errors="replace")
-        matches = re.findall(r"(\d+)\s+draws/frame", tail)
-        return int(matches[-1]) if matches else 0
+        draws_m = re.findall(r"(\d+)\s+draws/frame", tail)
+        drop_m = re.findall(r"(\d+)\s+without a host pipeline", tail)
+        draws = int(draws_m[-1]) if draws_m else 0
+        dropped = int(drop_m[-1]) if drop_m else 0
+        return (draws, dropped)
     except OSError:
-        return 0
+        return (0, 0)
 
 
 def validate_route(route_path: Path) -> dict:
@@ -163,7 +167,24 @@ def send_hotkey(kbd, key_code, hypr_key: str, visible: bool):
     kbd.syn()
 
 
-def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, downtown_teleport: bool, visible: bool) -> int:
+def read_autolab_plugin_events(plugins_log: Path | None) -> list[str]:
+    if plugins_log is None or not plugins_log.is_file():
+        return []
+    try:
+        lines = plugins_log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [ln.strip() for ln in lines if "AUTOLAB_" in ln]
+
+
+def run_world_bench(
+    run_dir: Path,
+    route_path: Path,
+    max_warmup_sec: float,
+    downtown_teleport: bool,
+    visible: bool,
+    plugins_log: Path | None = None,
+) -> int:
     data = validate_route(route_path)
     events = sorted(data["events"], key=lambda item: float(item["t"]))
     duration = float(data.get("duration", 45.0))
@@ -197,7 +218,7 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
         while time.monotonic() - t_start < max_warmup_sec:
             now = time.monotonic()
             snap = read_ipc_snapshot(ipc_dir)
-            draws = latest_draws_per_frame(runner_log)
+            draws, dropped_pso = latest_render_stats(runner_log)
 
             if snap is not None:
                 vram = snap["vram_used_mb"]
@@ -206,25 +227,25 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
                 if now - last_log >= 5.0:
                     print(
                         f"[world-bench] t={now - t_start:5.1f}s frame={snap['frame_index']} fps={snap['fps']:.1f} "
-                        f"draws={draws} vram={vram}MB pso_pending={pso} gpu_busy={busy:.0f}%",
+                        f"draws={draws} dropped_pso={dropped_pso} vram={vram}MB pso_pending={pso} gpu_busy={busy:.0f}%",
                         flush=True,
                     )
                     last_log = now
 
-                # World rendering heuristic: require real 3D scene draw counts (>=150 draws/frame).
-                # (With DXR Tier 1.2 RT enabled, menu VRAM alone exceeds 3.3 GB at 13 draws/frame.)
-                world_active = draws >= 150
-                if world_active and pso <= 8:
+                # World rendering heuristic: require full 3D scene load (draws >= 1500, VRAM >= 8000MB,
+                # and 0 dropped PSOs) settled for 8 full seconds so save spawn & intro camera are 100% done!
+                world_active = draws >= 1500 and vram >= 8000
+                if world_active and dropped_pso == 0:
                     if stable_in_world_since is None:
                         stable_in_world_since = now
-                        print(f"[world-bench] 3D world detected (draws={draws}, vram={vram}MB, pso={pso}) — settling 4s...", flush=True)
-                    elif now - stable_in_world_since >= 4.0:
+                        print(f"[world-bench] 3D world fully loaded (draws={draws}, dropped_pso=0, vram={vram}MB) — settling 8s before Downtown trigger...", flush=True)
+                    elif now - stable_in_world_since >= 8.0:
                         in_world = True
                         break
                 else:
                     stable_in_world_since = None
-                    # Gently tap A (BTN_SOUTH) every 3.5s on menus/prompts while not yet in-world.
-                    if not world_active and pso <= 50 and (now - last_tap) >= 3.5:
+                    # Gently tap A (BTN_SOUTH) every 3.5s on menus/prompts once boot settles (t>=8s).
+                    if draws < 150 and (now - t_start) >= 8.0 and (now - last_tap) >= 3.5:
                         tap_button(ui, e.BTN_SOUTH, 0.14)
                         last_tap = now
             time.sleep(0.25)
@@ -232,24 +253,46 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
         if not in_world:
             print("[world-bench] WARNING: did not reach steady 3D world before warmup timeout; running movement capture anyway.", flush=True)
 
+        downtown_verified = False
+        downtown_pos_line = ""
+        vehicle_spawn_line = ""
+        seen_plugin_lines = 0
+
         if downtown_teleport and in_world:
-            print("[world-bench] Triggering Menyoo DX12 Downtown Vice City teleport (HOME)...", flush=True)
-            for _ in range(2):
-                send_hotkey(kbd, e.KEY_HOME, "Home", visible)
-                time.sleep(1.5)
-            # Wait up to 45s for Downtown streaming + RT BLAS + any new downtown pipelines to settle.
-            settle_start = time.monotonic()
+            trigger_file = plugins_log.parent / "autolab_trigger.txt" if plugins_log else None
+            if trigger_file is not None:
+                trigger_file.write_text("TELEPORT_DOWNTOWN\n", encoding="utf-8")
+                print(f"[world-bench] Game loaded! Wrote post-load Downtown trigger: {trigger_file}", flush=True)
+            print("[world-bench] Waiting for autolab_downtown.dll to confirm sustained Downtown Vice City arrival...", flush=True)
+            tp_start = time.monotonic()
+            tp_arrived_at = None
             settle_ok = None
-            while time.monotonic() - settle_start < 45.0:
+            while time.monotonic() - tp_start < 75.0:
+                events_seen = read_autolab_plugin_events(plugins_log)
+                while seen_plugin_lines < len(events_seen):
+                    ln = events_seen[seen_plugin_lines]
+                    print(f"[plugin] {ln}", flush=True)
+                    if "AUTOLAB_CONFIRMED_DOWNTOWN" in ln:
+                        downtown_verified = True
+                        downtown_pos_line = ln
+                        if tp_arrived_at is None:
+                            tp_arrived_at = time.monotonic()
+                    if "AUTOLAB_VEHICLE_SPAWNED" in ln:
+                        vehicle_spawn_line = ln
+                    seen_plugin_lines += 1
+
                 snap = read_ipc_snapshot(ipc_dir)
-                draws = latest_draws_per_frame(runner_log)
-                if snap is not None:
+                draws, dropped_pso = latest_render_stats(runner_log)
+                if snap is not None and (int(time.monotonic() - tp_start) % 3 == 0):
                     print(
-                        f"[downtown-settle {time.monotonic() - settle_start:4.1f}s] fps={snap['fps']:.1f} "
-                        f"draws={draws} vram={snap['vram_used_mb']}MB pso={snap['pso_pending']} gpu={snap['gpu_busy_pct']:.0f}%",
+                        f"[downtown-settle {time.monotonic() - tp_start:4.1f}s] tp={downtown_verified} "
+                        f"fps={snap['fps']:.1f} draws={draws} dropped_pso={dropped_pso} "
+                        f"vram={snap['vram_used_mb']}MB pso={snap['pso_pending']} gpu={snap['gpu_busy_pct']:.0f}%",
                         flush=True,
                     )
-                    if snap["pso_pending"] <= 8 and (time.monotonic() - settle_start) >= 8.0:
+                if downtown_verified and vehicle_spawn_line and snap is not None:
+                    # Give Downtown streets + RT BLAS at least 8s after arrival & 0 dropped PSOs to settle.
+                    if dropped_pso == 0 and (time.monotonic() - (tp_arrived_at or tp_start)) >= 8.0:
                         if settle_ok is None:
                             settle_ok = time.monotonic()
                         elif time.monotonic() - settle_ok >= 3.0:
@@ -257,9 +300,8 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
                     else:
                         settle_ok = None
                 time.sleep(1.0)
-            # Capture a screenshot in Downtown via Menyoo (END).
-            send_hotkey(kbd, e.KEY_END, "End", visible)
-            time.sleep(0.5)
+            if not downtown_verified:
+                print("[world-bench] WARNING: autolab_downtown.dll did not confirm Downtown teleport before timeout!", flush=True)
 
         print(f"[world-bench] STARTING RAW IN-WORLD MOVEMENT CAPTURE ({duration:.0f}s, {len(events)} input events)", flush=True)
         t0 = time.monotonic()
@@ -267,7 +309,7 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
         last_seq = -1
         snapshots = []
         raw_frame_us = []
-        peak_draws = latest_draws_per_frame(runner_log)
+        peak_draws, _ = latest_render_stats(runner_log)
 
         while True:
             elapsed = time.monotonic() - t0
@@ -280,9 +322,10 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
             snap = read_ipc_snapshot(ipc_dir)
             if snap is not None and snap["seq"] != last_seq:
                 last_seq = snap["seq"]
-                d = latest_draws_per_frame(runner_log)
+                d, dropped_pso = latest_render_stats(runner_log)
                 peak_draws = max(peak_draws, d)
                 snap["draws_per_frame"] = d
+                snap["dropped_without_pso"] = dropped_pso
                 snapshots.append(snap)
                 # Collect only fresh non-zero microseconds from the tail of the ring.
                 ring = [u for u in snap["frame_ring_us"] if u > 0]
@@ -302,8 +345,14 @@ def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, down
             time.sleep(0.05)
 
         neutralize(ui)
+        plugin_events = read_autolab_plugin_events(plugins_log)
         summary = {
             "in_world_reached": in_world,
+            "downtown_requested": downtown_teleport,
+            "downtown_verified": downtown_verified,
+            "downtown_arrival": downtown_pos_line,
+            "downtown_vehicle": vehicle_spawn_line,
+            "plugin_events": plugin_events,
             "duration_sec": round(time.monotonic() - t0, 2),
             "peak_draws_per_frame": peak_draws,
             "snapshot_count": len(snapshots),
@@ -360,7 +409,6 @@ def replay_route(route_path: Path, start_delay: float, dry_run: bool, frames_dir
     finally:
         neutralize(ui)
         ui.close()
-        kbd.close()
     return 0
 
 
@@ -413,6 +461,7 @@ def main() -> int:
     p_wb.add_argument("--max-warmup", type=float, default=360.0)
     p_wb.add_argument("--downtown", action="store_true")
     p_wb.add_argument("--visible", action="store_true")
+    p_wb.add_argument("--plugins-log", type=Path, default=None)
 
     p_rec = sub.add_parser("record")
     p_rec.add_argument("output", type=Path)
@@ -423,7 +472,7 @@ def main() -> int:
     if args.cmd == "replay":
         return replay_route(args.route, args.start_delay, args.dry_run, args.frames_dir)
     if args.cmd == "world-bench":
-        return run_world_bench(args.run_dir, args.route, args.max_warmup, args.downtown, args.visible)
+        return run_world_bench(args.run_dir, args.route, args.max_warmup, args.downtown, args.visible, args.plugins_log)
     return record_route(args.output, args.device, args.duration)
 
 

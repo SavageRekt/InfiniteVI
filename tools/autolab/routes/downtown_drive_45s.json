@@ -1,0 +1,30 @@
+{
+  "name": "downtown_drive_45s",
+  "description": "45s Downtown Vice City driving + full 360-degree camera sweep route (RT throttle, smooth steering, no handbrake hold).",
+  "duration": 45.0,
+  "checkpoints": [8.0, 18.0, 28.0, 38.0],
+  "events": [
+    { "t": 0.2,  "type": "EV_ABS", "code": "ABS_RZ", "value": 245 },
+    { "t": 0.2,  "type": "EV_ABS", "code": "ABS_Y",  "value": -30000 },
+    { "t": 2.5,  "type": "EV_ABS", "code": "ABS_RX", "value": 16000 },
+    { "t": 5.5,  "type": "EV_ABS", "code": "ABS_RX", "value": 0 },
+    { "t": 6.5,  "type": "EV_ABS", "code": "ABS_X",  "value": 12000 },
+    { "t": 9.0,  "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 11.5, "type": "EV_ABS", "code": "ABS_RX", "value": -18000 },
+    { "t": 15.5, "type": "EV_ABS", "code": "ABS_RX", "value": 0 },
+    { "t": 17.0, "type": "EV_ABS", "code": "ABS_X",  "value": -14000 },
+    { "t": 19.5, "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 21.0, "type": "EV_ABS", "code": "ABS_RY", "value": -9000 },
+    { "t": 23.0, "type": "EV_ABS", "code": "ABS_RY", "value": 0 },
+    { "t": 24.5, "type": "EV_ABS", "code": "ABS_RX", "value": 20000 },
+    { "t": 29.5, "type": "EV_ABS", "code": "ABS_RX", "value": 0 },
+    { "t": 31.0, "type": "EV_ABS", "code": "ABS_X",  "value": 14000 },
+    { "t": 34.0, "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 36.0, "type": "EV_ABS", "code": "ABS_X",  "value": -12000 },
+    { "t": 39.0, "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 40.0, "type": "EV_ABS", "code": "ABS_RX", "value": -16000 },
+    { "t": 43.0, "type": "EV_ABS", "code": "ABS_RX", "value": 0 },
+    { "t": 43.5, "type": "EV_ABS", "code": "ABS_RZ", "value": 0 },
+    { "t": 43.5, "type": "EV_ABS", "code": "ABS_Y",  "value": 0 }
+  ]
+}

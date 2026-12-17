@@ -163,7 +163,9 @@ if [[ -n "$INSTALL_DIR" && -d "$INSTALL_DIR/cache" ]]; then
     # Enable Menyoo DX12 mod folder when --downtown teleport is requested.
     if [[ $DOWNTOWN -eq 1 && -d "$SCRIPT_DIR/mods/active" ]]; then
         export LARP_MODS_DIR="$(to_wine_path "$SCRIPT_DIR/mods/active")"
-        echo "  Mods:   Menyoo DX12 enabled for Downtown Vice City teleport"
+        rm -f "$SCRIPT_DIR/mods/active/menyooStuff/autolab_trigger.txt"
+        : > "$SCRIPT_DIR/mods/active/menyooStuff/plugins.log"
+        echo "  Mods:   Menyoo DX12 + native autolab_downtown.dll (post-load trigger) enabled"
     fi
     # Wire upscaler & SDL3 DLLs if present.
     [[ -d "$INSTALL_DIR/bin/dlss" ]] && export LARP_DLSS_PATH="$(to_wine_path "$INSTALL_DIR/bin/dlss")"
@@ -215,7 +217,7 @@ export STEAM_COMPAT_TOOL_PATHS="${STEAM_COMPAT_TOOL_PATHS:-$(dirname -- "$PROTON
 export MANGOHUD=1
 export MANGOHUD_DLSYM=1
 if [[ "$MODE" == "visible" ]]; then
-    export MANGOHUD_CONFIG="log_duration=${DURATION},autostart_log=12,output_folder=${OUT_DIR},permit_upload=0,fps,frametime,frame_timing=1,vram,cpu_stats,gpu_stats,gpu_temp,position=top-left"
+    export MANGOHUD_CONFIG="log_duration=${DURATION},autostart_log=12,output_folder=${OUT_DIR},permit_upload=0,fps,frametime,frame_timing=1,vram,cpu_stats,gpu_stats,gpu_temp,position=top-right"
 else
     export MANGOHUD_CONFIG="no_display,log_duration=${DURATION},autostart_log=12,output_folder=${OUT_DIR},permit_upload=0,fps,frametime,vram,cpu_stats,gpu_stats"
 fi
@@ -251,7 +253,9 @@ fi
 RC=0
 if [[ $WORLD_BENCH -eq 1 ]]; then
     AP_EXTRA=()
-    [[ $DOWNTOWN -eq 1 ]] && AP_EXTRA+=(--downtown)
+    if [[ $DOWNTOWN -eq 1 ]]; then
+        AP_EXTRA+=(--downtown --plugins-log "$SCRIPT_DIR/mods/active/menyooStuff/plugins.log")
+    fi
     [[ "$MODE" == "visible" ]] && AP_EXTRA+=(--visible)
     python3 "$SCRIPT_DIR/autopilot.py" world-bench \
         --run-dir "$OUT_DIR" \
@@ -307,6 +311,9 @@ else
     set -e
 fi
 END_TS=$(date +%s)
+if [[ $DOWNTOWN -eq 1 && -f "$SCRIPT_DIR/mods/active/menyooStuff/plugins.log" ]]; then
+    cp -f "$SCRIPT_DIR/mods/active/menyooStuff/plugins.log" "$OUT_DIR/plugins.log"
+fi
 
 CRASHED="false"
 TIMED_OUT="false"
