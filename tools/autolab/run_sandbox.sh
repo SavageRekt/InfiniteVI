@@ -167,11 +167,34 @@ if [[ -n "$INSTALL_DIR" && -d "$INSTALL_DIR/cache" ]]; then
         : > "$SCRIPT_DIR/mods/active/menyooStuff/plugins.log"
         echo "  Mods:   Menyoo DX12 + native autolab_downtown.dll (post-load trigger) enabled"
     fi
-    # Wire upscaler & SDL3 DLLs if present.
-    [[ -d "$INSTALL_DIR/bin/dlss" ]] && export LARP_DLSS_PATH="$(to_wine_path "$INSTALL_DIR/bin/dlss")"
+    # Wire upscaler & SDL3 DLLs if present, combining host NVIDIA NGX + DLSS 4 + Ray Reconstruction.
+    SHARED_DLSS="$SCRIPT_DIR/shared-dlss"
+    mkdir -p "$SHARED_DLSS"
+    [[ -f "$INSTALL_DIR/bin/dlss/nvngx_dlss.dll" ]] && ln -sf "$INSTALL_DIR/bin/dlss/nvngx_dlss.dll" "$SHARED_DLSS/nvngx_dlss.dll"
+    for nvdir in /usr/lib/nvidia/wine /usr/lib64/nvidia/wine; do
+        if [[ -d "$nvdir" ]]; then
+            for f in _nvngx.dll nvngx.dll nvngx_dlssd.dll nvngx_dlssg.dll; do
+                [[ -f "$nvdir/$f" ]] && ln -sf "$nvdir/$f" "$SHARED_DLSS/$f"
+            done
+        fi
+    done
+    if [[ -f "$SHARED_DLSS/nvngx_dlss.dll" ]]; then
+        export LARP_DLSS_PATH="$(to_wine_path "$SHARED_DLSS")"
+    elif [[ -d "$INSTALL_DIR/bin/dlss" ]]; then
+        export LARP_DLSS_PATH="$(to_wine_path "$INSTALL_DIR/bin/dlss")"
+    fi
     [[ -d "$INSTALL_DIR/bin/fsr" ]] && export LARP_FSR_PATH="$(to_wine_path "$INSTALL_DIR/bin/fsr")"
     [[ -d "$INSTALL_DIR/bin/streamline" ]] && export LARP_STREAMLINE_DIR="$(to_wine_path "$INSTALL_DIR/bin/streamline")"
     [[ -f "$INSTALL_DIR/bin/SDL3.dll" ]] && export LARP_SDL_PATH="$(to_wine_path "$INSTALL_DIR/bin")"
+    # Optional sandbox settings.ini overrides (e.g. AUTOLAB_DISABLE_VRS=1, AUTOLAB_DISABLE_MOTION_BLUR=1).
+    if [[ -f "$DATA_DIR/7952987A/settings.ini" ]]; then
+        if [[ "${AUTOLAB_DISABLE_VRS:-0}" == "1" ]]; then
+            sed -i 's/^vrs_enabled = .*/vrs_enabled = off/' "$DATA_DIR/7952987A/settings.ini"
+        fi
+        if [[ "${AUTOLAB_DISABLE_MOTION_BLUR:-0}" == "1" ]]; then
+            sed -i 's/^motion_blur = .*/motion_blur = off/' "$DATA_DIR/7952987A/settings.ini"
+        fi
+    fi
 fi
 mkdir -p -- "$SHARED_CACHE/nv_cache" "$SHARED_CACHE/vkd3d_cache"
 
@@ -193,6 +216,8 @@ PROTON_FILES=$(dirname -- "$(dirname -- "$WINE_BIN")")
 if [[ -d "$PROTON_FILES/lib/wine" ]]; then
     DLL_PATHS=()
     for d in \
+        /usr/lib/nvidia/wine \
+        /usr/lib64/nvidia/wine \
         "$PROTON_FILES/lib/wine/vkd3d-proton/x86_64-windows" \
         "$PROTON_FILES/lib/wine/dxvk/x86_64-windows" \
         "$PROTON_FILES/lib/wine/nvapi/x86_64-windows" \
@@ -213,6 +238,10 @@ export LARP_RESOLUTION="${WIDTH}x${HEIGHT}"
 export LARP_FRAME_RATE="$FPS_CAP"
 export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-off}"
 export LARP_INTRO="0"
+if [[ "${AUTOLAB_CAPTURE_FRAMES:-1}" == "1" ]]; then
+    export LARP_CAPTURE="$(to_wine_path "$FRAMES_DIR")"
+    export LARP_CAPTURE_FULLRES="1"
+fi
 export STEAM_COMPAT_TOOL_PATHS="${STEAM_COMPAT_TOOL_PATHS:-$(dirname -- "$PROTON_FILES")}"
 export MANGOHUD=1
 export MANGOHUD_DLSYM=1
@@ -257,6 +286,7 @@ if [[ $WORLD_BENCH -eq 1 ]]; then
         AP_EXTRA+=(--downtown --plugins-log "$SCRIPT_DIR/mods/active/menyooStuff/plugins.log")
     fi
     [[ "$MODE" == "visible" ]] && AP_EXTRA+=(--visible)
+    [[ "${AUTOLAB_CAPTURE_FRAMES:-1}" == "1" ]] && AP_EXTRA+=(--frames-dir "$FRAMES_DIR")
     python3 "$SCRIPT_DIR/autopilot.py" world-bench \
         --run-dir "$OUT_DIR" \
         --route "$ROUTE" \

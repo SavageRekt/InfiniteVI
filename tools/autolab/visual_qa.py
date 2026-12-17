@@ -14,6 +14,7 @@ Maps flagged frames to active shader hashes and hitch reports from `infinite-ipc
 import argparse
 import json
 import math
+import re
 import struct
 from pathlib import Path
 from PIL import Image
@@ -72,15 +73,50 @@ def compare_rgb(ref_px: list[tuple[int, int, int]], cand_px: list[tuple[int, int
     return round(psnr, 2), round(ssim, 4)
 
 
+def frame_number(path: Path) -> int:
+    m = re.search(r"frame-(\d+)\.png$", path.name)
+    return int(m.group(1)) if m else 999999
+
+
+def checkerboard_speckle_score(path: Path) -> float:
+    """Measures 2x2 high-frequency checkerboard/dither speckle across the central street/vehicle ROI."""
+    with Image.open(path) as img:
+        w, h = img.size
+        # Central 60% ROI where player vehicle, wheels, traffic, and road sit
+        x0, y0, x1, y1 = int(w * 0.2), int(h * 0.35), int(w * 0.8), int(h * 0.90)
+        roi = img.convert("L").crop((x0, y0, x1, y1))
+        # Stride by 4px for speed while preserving exact 1-pixel neighbor checkerboard contrast
+        rw, rh = roi.size
+        px = roi.load()
+        cb_hits = 0
+        samples = 0
+        for y in range(2, rh - 2, 4):
+            for x in range(2, rw - 2, 4):
+                c = px[x, y]
+                # 2x2 alternating checkerboard kernel: (c + diag) - (right + down)
+                diag = px[x + 1, y + 1]
+                r = px[x + 1, y]
+                d = px[x, y + 1]
+                cb = abs((c + diag) - (r + d))
+                samples += 1
+                if cb >= 28:
+                    cb_hits += 1
+        return round((cb_hits / max(samples, 1)) * 100.0, 3)
+
+
 def analyze_run(run_dir: Path, golden_dir: Path | None) -> dict:
     frames_dir = run_dir / "frames"
     ipc_dir = run_dir / "ipc"
-    pngs = sorted(frames_dir.glob("*.png")) if frames_dir.is_dir() else []
+    all_pngs = sorted(frames_dir.glob("*.png"), key=frame_number) if frames_dir.is_dir() else []
+    # Skip boot/logo frames (frame <= 512) when real in-world frames (> 512) are present.
+    inworld_pngs = [p for p in all_pngs if frame_number(p) > 512]
+    pngs = inworld_pngs if inworld_pngs else all_pngs
     active_shaders = read_active_shaders(ipc_dir)
 
     frame_reports = []
     prev_px = None
     anomalies = 0
+    speckle_scores = []
 
     for png in pngs:
         px = downscale_rgb(png)
@@ -88,6 +124,8 @@ def analyze_run(run_dir: Path, golden_dir: Path | None) -> dict:
         lit = sum(1 for r, g, b in px if r > 8 or g > 8 or b > 8)
         magenta = sum(1 for r, g, b in px if r >= 210 and b >= 210 and g <= 45)
         blown = sum(1 for r, g, b in px if r >= 250 and g >= 250 and b >= 250)
+        speckle = checkerboard_speckle_score(png)
+        speckle_scores.append(speckle)
 
         flags = []
         if lit / total < 0.01:
@@ -117,16 +155,19 @@ def analyze_run(run_dir: Path, golden_dir: Path | None) -> dict:
             "lit_ratio": round(lit / total, 4),
             "magenta_ratio": round(magenta / total, 4),
             "blown_bloom_ratio": round(blown / total, 4),
+            "speckle_pct": speckle,
             "psnr_db": psnr,
             "ssim": ssim,
             "flags": flags,
             "active_shaders": active_shaders if flags else [],
         })
 
+    avg_speckle = round(sum(speckle_scores) / max(len(speckle_scores), 1), 3) if speckle_scores else 0.0
     report = {
         "run_dir": str(run_dir),
         "frames_checked": len(pngs),
         "anomaly_count": anomalies,
+        "avg_speckle_pct": avg_speckle,
         "pass": anomalies == 0,
         "active_shaders": active_shaders,
         "frames": frame_reports,

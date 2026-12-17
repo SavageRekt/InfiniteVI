@@ -1208,8 +1208,9 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     }
     if cfg!(target_os = "linux") {
         cmd.env("WINEPREFIX", &cfg.linux.wine_prefix);
-        cmd.env("WINEDLLOVERRIDES", "dxgi,d3d12,d3d12core,nvapi64,_nvngx,nvngx=n,b");
+        cmd.env("WINEDLLOVERRIDES", "dxgi,d3d12,d3d12core,d3dcompiler_47,nvapi64,_nvngx,nvngx=n,b");
         cmd.env("DXVK_ENABLE_NVAPI", "1");
+        cmd.env("PROTON_ENABLE_NVAPI", "1");
         cmd.env("VKD3D_CONFIG", &cfg.linux.vkd3d_config);
         cmd.env("VKD3D_DISABLE_EXTENSIONS", "VK_EXT_descriptor_buffer,VK_EXT_device_generated_commands");
         cmd.env("WINEFSYNC", "1");
@@ -1336,6 +1337,17 @@ fn prepare_wine_prefix(cfg: &AppConfig, tx: &Sender<LogEntry>) {
             "lib/wine/nvapi/x86_64-windows",
         ] {
             total += copy_dlls_if_missing(&files.join(rel), &sys32, true);
+        }
+        // Provision host NVIDIA Wine NGX DLLs (_nvngx.dll, nvngx.dll, nvngx_dlssd.dll, nvngx_dlssg.dll)
+        // so DLSS 4 Transformer, Ray Reconstruction, and Streamline work automatically on Linux!
+        for nv_dir in [
+            Path::new("/usr/lib/nvidia/wine"),
+            Path::new("/usr/lib64/nvidia/wine"),
+            Path::new("/usr/lib/x86_64-linux-gnu/nvidia/wine"),
+        ] {
+            if nv_dir.exists() {
+                total += copy_dlls_if_missing(nv_dir, &sys32, true);
+            }
         }
         for rel in [
             "lib/vkd3d/i386-windows",

@@ -113,7 +113,7 @@ def latest_render_stats(runner_log: Path) -> tuple[int, int]:
         return (0, 0)
     try:
         data = runner_log.read_bytes()
-        tail = data[-16384:].decode("utf-8", errors="replace")
+        tail = data[-262144:].decode("utf-8", errors="replace")
         draws_m = re.findall(r"(\d+)\s+draws/frame", tail)
         drop_m = re.findall(r"(\d+)\s+without a host pipeline", tail)
         draws = int(draws_m[-1]) if draws_m else 0
@@ -184,6 +184,7 @@ def run_world_bench(
     downtown_teleport: bool,
     visible: bool,
     plugins_log: Path | None = None,
+    frames_dir: Path | None = None,
 ) -> int:
     data = validate_route(route_path)
     events = sorted(data["events"], key=lambda item: float(item["t"]))
@@ -232,9 +233,9 @@ def run_world_bench(
                     )
                     last_log = now
 
-                # World rendering heuristic: require full 3D scene load (draws >= 1500, VRAM >= 8000MB,
-                # and 0 dropped PSOs) settled for 8 full seconds so save spawn & intro camera are 100% done!
-                world_active = draws >= 1500 and vram >= 8000
+                # World rendering heuristic: full 3D scene load (VRAM >= 8000MB and either draws >= 1500
+                # or sustained high GPU busy >= 80%, with 0 dropped PSOs), settled 8s before trigger.
+                world_active = vram >= 8000 and (draws >= 1500 or busy >= 80.0)
                 if world_active and dropped_pso == 0:
                     if stable_in_world_since is None:
                         stable_in_world_since = now
@@ -304,6 +305,8 @@ def run_world_bench(
                 print("[world-bench] WARNING: autolab_downtown.dll did not confirm Downtown teleport before timeout!", flush=True)
 
         print(f"[world-bench] STARTING RAW IN-WORLD MOVEMENT CAPTURE ({duration:.0f}s, {len(events)} input events)", flush=True)
+        checkpoints = sorted(float(t) for t in data.get("checkpoints", [4.0, 12.0, 22.0, 35.0]))
+        cp_idx = 0
         t0 = time.monotonic()
         ev_idx = 0
         last_seq = -1
@@ -313,6 +316,11 @@ def run_world_bench(
 
         while True:
             elapsed = time.monotonic() - t0
+            if frames_dir is not None and cp_idx < len(checkpoints) and elapsed >= checkpoints[cp_idx]:
+                # Trigger infinite.exe's zero-stall async 4K PNG capture via `frames/now` sentinel!
+                (frames_dir / "now").write_text(f"{elapsed:.2f}\n", encoding="utf-8")
+                print(f"[world-bench] Triggered 4K frame capture at t={elapsed:.1f}s (checkpoint #{cp_idx})", flush=True)
+                cp_idx += 1
             while ev_idx < len(events) and float(events[ev_idx]["t"]) <= elapsed:
                 ev = events[ev_idx]
                 ui.write(getattr(e, ev["type"]), getattr(e, ev["code"]), int(ev["value"]))
@@ -462,6 +470,7 @@ def main() -> int:
     p_wb.add_argument("--downtown", action="store_true")
     p_wb.add_argument("--visible", action="store_true")
     p_wb.add_argument("--plugins-log", type=Path, default=None)
+    p_wb.add_argument("--frames-dir", type=Path, default=None)
 
     p_rec = sub.add_parser("record")
     p_rec.add_argument("output", type=Path)
@@ -472,7 +481,7 @@ def main() -> int:
     if args.cmd == "replay":
         return replay_route(args.route, args.start_delay, args.dry_run, args.frames_dir)
     if args.cmd == "world-bench":
-        return run_world_bench(args.run_dir, args.route, args.max_warmup, args.downtown, args.visible, args.plugins_log)
+        return run_world_bench(args.run_dir, args.route, args.max_warmup, args.downtown, args.visible, args.plugins_log, args.frames_dir)
     return record_route(args.output, args.device, args.duration)
 
 

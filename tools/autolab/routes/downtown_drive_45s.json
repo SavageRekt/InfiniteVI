@@ -2,7 +2,7 @@
   "name": "downtown_drive_45s",
   "description": "45s Downtown Vice City driving + full 360-degree camera sweep route (RT throttle, smooth steering, no handbrake hold).",
   "duration": 45.0,
-  "checkpoints": [8.0, 18.0, 28.0, 38.0],
+  "checkpoints": [2.5, 6.0, 12.0, 22.0, 34.0],
   "events": [
     { "t": 0.2,  "type": "EV_ABS", "code": "ABS_RZ", "value": 245 },
     { "t": 0.2,  "type": "EV_ABS", "code": "ABS_Y",  "value": -30000 },
