@@ -1,0 +1,14 @@
+[package]
+name = "infinite-ui"
+description = "Indestructible pure-Rust CPU RGBA renderer for Infinite's F10 Settings Studio and F9 Perf Telemetry HUD."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+infinite-ipc.workspace = true
+
+[lints]
+workspace = true

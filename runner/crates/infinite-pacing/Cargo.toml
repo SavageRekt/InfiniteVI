@@ -1,0 +1,15 @@
+[package]
+name = "infinite-pacing"
+description = "Closed-loop console frame pacing governor, VBlank background budget gate, and hardware COPY-queue DMA scheduler."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+infinite-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

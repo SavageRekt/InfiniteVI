@@ -1,0 +1,26 @@
+{
+  "name": "city_drive_60s",
+  "description": "Deterministic 60-second drive + camera sweep route for apples-to-apples 1% low, VRAM streaming, and visual QA benchmarks.",
+  "duration": 60.0,
+  "checkpoints": [10.0, 22.0, 35.0, 48.0, 58.0],
+  "events": [
+    { "t": 0.5,  "type": "EV_ABS", "code": "ABS_RZ", "value": 210 },
+    { "t": 4.0,  "type": "EV_ABS", "code": "ABS_RX", "value": 12000 },
+    { "t": 6.5,  "type": "EV_ABS", "code": "ABS_RX", "value": 0 },
+    { "t": 9.0,  "type": "EV_ABS", "code": "ABS_X",  "value": 9500 },
+    { "t": 11.5, "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 15.0, "type": "EV_ABS", "code": "ABS_RZ", "value": 255 },
+    { "t": 20.0, "type": "EV_ABS", "code": "ABS_RX", "value": -14000 },
+    { "t": 23.0, "type": "EV_ABS", "code": "ABS_RX", "value": 0 },
+    { "t": 28.0, "type": "EV_ABS", "code": "ABS_X",  "value": -10000 },
+    { "t": 31.0, "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 36.0, "type": "EV_ABS", "code": "ABS_RY", "value": -8000 },
+    { "t": 38.5, "type": "EV_ABS", "code": "ABS_RY", "value": 0 },
+    { "t": 44.0, "type": "EV_ABS", "code": "ABS_X",  "value": 8000 },
+    { "t": 47.0, "type": "EV_ABS", "code": "ABS_X",  "value": 0 },
+    { "t": 52.0, "type": "EV_ABS", "code": "ABS_RZ", "value": 120 },
+    { "t": 56.0, "type": "EV_ABS", "code": "ABS_RZ", "value": 0 },
+    { "t": 57.0, "type": "EV_ABS", "code": "ABS_Z",  "value": 200 },
+    { "t": 59.0, "type": "EV_ABS", "code": "ABS_Z",  "value": 0 }
+  ]
+}

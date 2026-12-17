@@ -1,0 +1,15 @@
+[package]
+name = "infinite-parity"
+description = "Performance-first shader policy with opt-in 1:1 Xbox Series X accuracy mode, live A/B overrides, and pixel-diff verifier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+infinite-core.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

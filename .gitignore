@@ -1,0 +1,5 @@
+runner/target/
+launcher/target/
+tools/autolab/results/
+*.profdata
+*.profraw
