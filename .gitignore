@@ -1,5 +1,8 @@
 runner/target/
 launcher/target/
 tools/autolab/results/
+tools/autolab/shared-cache/
+tools/autolab/saves/
+tools/autolab/mods/
 *.profdata
 *.profraw

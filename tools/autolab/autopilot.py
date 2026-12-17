@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Deterministic Virtual Xbox Controller Autopilot for Infinite Autolab.
+"""Deterministic Virtual Xbox Controller Autopilot & World-Entry Driver.
 
 Creates a virtual Xbox 360 / Series X gamepad via Linux `/dev/uinput`
-(`python-evdev`) so Wayland, gamescope, and Wine/Proton receive identical
-controller inputs across every benchmark run.
+(`python-evdev`). Supports:
+- `replay`: deterministic route replay
+- `world-bench`: pipeline-aware state machine that waits for shader/PSO
+  compilation to finish, navigates menus into the 3D open world, runs the
+  movement + camera sweep route, and records *only* active in-world frames
+  into `inworld_samples.json` for raw gameplay scoring.
+- `record`: record a route from a physical gamepad
 """
 
 import argparse
 import json
+import re
+import shutil
+import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,7 +32,6 @@ except ImportError:
 
 
 def xbox_capabilities():
-    """Standard xpad/Xbox controller capability map recognized by Proton/GameInput."""
     stick = AbsInfo(value=0, min=-32768, max=32767, fuzz=16, flat=128, resolution=0)
     trigger = AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)
     hat = AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)
@@ -54,6 +62,63 @@ def xbox_capabilities():
     }
 
 
+def read_ipc_snapshot(ipc_dir: Path) -> dict | None:
+    telem = ipc_dir / "telemetry.bin"
+    if not telem.is_file():
+        return None
+    raw = telem.read_bytes()
+    if len(raw) < 120 or raw[:8] != b"INFTELEM":
+        return None
+    version, declared = struct.unpack_from("<II", raw, 8)
+    if version != 1 or declared != len(raw):
+        return None
+    seq, ts, frame = struct.unpack_from("<QQQ", raw, 16)
+    seq_tail, = struct.unpack_from("<Q", raw, len(raw) - 8)
+    if seq != seq_tail:
+        return None
+    floats = struct.unpack_from("<10f", raw, 40)
+    ints = struct.unpack_from("<10I", raw, 80)
+    ring = list(struct.unpack_from("<120I", raw, 120))
+    return {
+        "seq": seq,
+        "timestamp_ms": ts,
+        "frame_index": frame,
+        "fps": floats[0],
+        "frame_ms": floats[1],
+        "p99_ms": floats[2],
+        "p999_ms": floats[3],
+        "max_ms": floats[4],
+        "cpu_submit_ms": floats[5],
+        "gpu_wait_ms": floats[6],
+        "thin_wait_ms": floats[7],
+        "gpu_busy_pct": floats[8],
+        "copy_mb_per_frame": floats[9],
+        "vram_used_mb": ints[0],
+        "vram_budget_mb": ints[1],
+        "vram_target_mb": ints[2],
+        "state_flags": ints[3],
+        "pso_pending": ints[4],
+        "pso_total": ints[5],
+        "active_replacements": ints[6],
+        "blas_compacted_mb": ints[7],
+        "barriers_coalesced": ints[8],
+        "indirect_merged": ints[9],
+        "frame_ring_us": ring,
+    }
+
+
+def latest_draws_per_frame(runner_log: Path) -> int:
+    if not runner_log.is_file():
+        return 0
+    try:
+        data = runner_log.read_bytes()
+        tail = data[-16384:].decode("utf-8", errors="replace")
+        matches = re.findall(r"(\d+)\s+draws/frame", tail)
+        return int(matches[-1]) if matches else 0
+    except OSError:
+        return 0
+
+
 def validate_route(route_path: Path) -> dict:
     data = json.loads(route_path.read_text(encoding="utf-8"))
     if "events" not in data or not isinstance(data["events"], list):
@@ -64,19 +129,208 @@ def validate_route(route_path: Path) -> dict:
     return data
 
 
+def tap_button(ui, code, hold_sec: float = 0.12):
+    ui.write(e.EV_KEY, code, 1)
+    ui.syn()
+    time.sleep(hold_sec)
+    ui.write(e.EV_KEY, code, 0)
+    ui.syn()
+
+
+def neutralize(ui):
+    for axis in (e.ABS_X, e.ABS_Y, e.ABS_RX, e.ABS_RY, e.ABS_Z, e.ABS_RZ):
+        ui.write(e.EV_ABS, axis, 0)
+    for btn in (e.BTN_SOUTH, e.BTN_EAST, e.BTN_NORTH, e.BTN_WEST, e.BTN_START):
+        ui.write(e.EV_KEY, btn, 0)
+    ui.syn()
+
+
+def send_hotkey(kbd, key_code, hypr_key: str, visible: bool):
+    if visible and shutil.which("hyprctl"):
+        # Deliver hotkey directly to gamescope on LG OLED Workspace 5 via Omarchy Hyprland-Lua!
+        lua_expr = f'hl.dispatch(hl.dsp.send_shortcut({{ mods = "", key = "{hypr_key}", window = "class:^(gamescope)$" }}))'
+        subprocess.run(
+            ["hyprctl", "eval", lua_expr],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return
+    kbd.write(e.EV_KEY, key_code, 1)
+    kbd.syn()
+    time.sleep(0.18)
+    kbd.write(e.EV_KEY, key_code, 0)
+    kbd.syn()
+
+
+def run_world_bench(run_dir: Path, route_path: Path, max_warmup_sec: float, downtown_teleport: bool, visible: bool) -> int:
+    data = validate_route(route_path)
+    events = sorted(data["events"], key=lambda item: float(item["t"]))
+    duration = float(data.get("duration", 45.0))
+    ipc_dir = run_dir / "ipc"
+    runner_log = run_dir / "runner.log"
+    done_marker = run_dir / "bench_done.marker"
+
+    if UInput is None:
+        print("python-evdev required for world-bench", file=sys.stderr)
+        return 1
+
+    ui = UInput(
+        xbox_capabilities(),
+        name="Microsoft X-Box 360 pad",
+        vendor=0x045E,
+        product=0x028E,
+        version=0x0110,
+    )
+    kbd = UInput(
+        {e.EV_KEY: [e.KEY_HOME, e.KEY_END, e.KEY_ENTER, e.KEY_ESC]},
+        name="Infinite Autolab Virtual Keyboard",
+    )
+    t_start = time.monotonic()
+    last_tap = 0.0
+    last_log = 0.0
+    in_world = False
+    stable_in_world_since = None
+
+    try:
+        print(f"[world-bench] waiting for runner + pipeline compilation + 3D world entry (max {max_warmup_sec:.0f}s)...", flush=True)
+        while time.monotonic() - t_start < max_warmup_sec:
+            now = time.monotonic()
+            snap = read_ipc_snapshot(ipc_dir)
+            draws = latest_draws_per_frame(runner_log)
+
+            if snap is not None:
+                vram = snap["vram_used_mb"]
+                pso = snap["pso_pending"]
+                busy = snap["gpu_busy_pct"]
+                if now - last_log >= 5.0:
+                    print(
+                        f"[world-bench] t={now - t_start:5.1f}s frame={snap['frame_index']} fps={snap['fps']:.1f} "
+                        f"draws={draws} vram={vram}MB pso_pending={pso} gpu_busy={busy:.0f}%",
+                        flush=True,
+                    )
+                    last_log = now
+
+                # World rendering heuristic: require real 3D scene draw counts (>=150 draws/frame).
+                # (With DXR Tier 1.2 RT enabled, menu VRAM alone exceeds 3.3 GB at 13 draws/frame.)
+                world_active = draws >= 150
+                if world_active and pso <= 8:
+                    if stable_in_world_since is None:
+                        stable_in_world_since = now
+                        print(f"[world-bench] 3D world detected (draws={draws}, vram={vram}MB, pso={pso}) — settling 4s...", flush=True)
+                    elif now - stable_in_world_since >= 4.0:
+                        in_world = True
+                        break
+                else:
+                    stable_in_world_since = None
+                    # Gently tap A (BTN_SOUTH) every 3.5s on menus/prompts while not yet in-world.
+                    if not world_active and pso <= 50 and (now - last_tap) >= 3.5:
+                        tap_button(ui, e.BTN_SOUTH, 0.14)
+                        last_tap = now
+            time.sleep(0.25)
+
+        if not in_world:
+            print("[world-bench] WARNING: did not reach steady 3D world before warmup timeout; running movement capture anyway.", flush=True)
+
+        if downtown_teleport and in_world:
+            print("[world-bench] Triggering Menyoo DX12 Downtown Vice City teleport (HOME)...", flush=True)
+            for _ in range(2):
+                send_hotkey(kbd, e.KEY_HOME, "Home", visible)
+                time.sleep(1.5)
+            # Wait up to 45s for Downtown streaming + RT BLAS + any new downtown pipelines to settle.
+            settle_start = time.monotonic()
+            settle_ok = None
+            while time.monotonic() - settle_start < 45.0:
+                snap = read_ipc_snapshot(ipc_dir)
+                draws = latest_draws_per_frame(runner_log)
+                if snap is not None:
+                    print(
+                        f"[downtown-settle {time.monotonic() - settle_start:4.1f}s] fps={snap['fps']:.1f} "
+                        f"draws={draws} vram={snap['vram_used_mb']}MB pso={snap['pso_pending']} gpu={snap['gpu_busy_pct']:.0f}%",
+                        flush=True,
+                    )
+                    if snap["pso_pending"] <= 8 and (time.monotonic() - settle_start) >= 8.0:
+                        if settle_ok is None:
+                            settle_ok = time.monotonic()
+                        elif time.monotonic() - settle_ok >= 3.0:
+                            break
+                    else:
+                        settle_ok = None
+                time.sleep(1.0)
+            # Capture a screenshot in Downtown via Menyoo (END).
+            send_hotkey(kbd, e.KEY_END, "End", visible)
+            time.sleep(0.5)
+
+        print(f"[world-bench] STARTING RAW IN-WORLD MOVEMENT CAPTURE ({duration:.0f}s, {len(events)} input events)", flush=True)
+        t0 = time.monotonic()
+        ev_idx = 0
+        last_seq = -1
+        snapshots = []
+        raw_frame_us = []
+        peak_draws = latest_draws_per_frame(runner_log)
+
+        while True:
+            elapsed = time.monotonic() - t0
+            while ev_idx < len(events) and float(events[ev_idx]["t"]) <= elapsed:
+                ev = events[ev_idx]
+                ui.write(getattr(e, ev["type"]), getattr(e, ev["code"]), int(ev["value"]))
+                ui.syn()
+                ev_idx += 1
+
+            snap = read_ipc_snapshot(ipc_dir)
+            if snap is not None and snap["seq"] != last_seq:
+                last_seq = snap["seq"]
+                d = latest_draws_per_frame(runner_log)
+                peak_draws = max(peak_draws, d)
+                snap["draws_per_frame"] = d
+                snapshots.append(snap)
+                # Collect only fresh non-zero microseconds from the tail of the ring.
+                ring = [u for u in snap["frame_ring_us"] if u > 0]
+                if ring:
+                    take = min(len(ring), max(1, int(round(snap["fps"]))))
+                    raw_frame_us.extend(ring[-take:])
+                print(
+                    f"[in-world {elapsed:4.1f}s] fps={snap['fps']:5.1f} ({snap['frame_ms']:4.1f}ms) "
+                    f"1%={snap['p99_ms']:4.1f}ms max={snap['max_ms']:5.1f}ms draws={d} "
+                    f"vram={snap['vram_used_mb']}MB pso={snap['pso_pending']} gpu={snap['gpu_busy_pct']:.0f}% "
+                    f"barriers_merged={snap['barriers_coalesced']} blas_saved={snap['blas_compacted_mb']}MB",
+                    flush=True,
+                )
+
+            if elapsed >= duration:
+                break
+            time.sleep(0.05)
+
+        neutralize(ui)
+        summary = {
+            "in_world_reached": in_world,
+            "duration_sec": round(time.monotonic() - t0, 2),
+            "peak_draws_per_frame": peak_draws,
+            "snapshot_count": len(snapshots),
+            "raw_frame_count": len(raw_frame_us),
+            "raw_frame_us": raw_frame_us,
+            "snapshots": [{k: v for k, v in s.items() if k != "frame_ring_us"} for s in snapshots],
+        }
+        (run_dir / "inworld_samples.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        done_marker.write_text("done\n", encoding="utf-8")
+        print(f"[world-bench] DONE: captured {len(snapshots)} snapshots ({len(raw_frame_us)} frames, peak {peak_draws} draws/frame).", flush=True)
+        return 0
+    finally:
+        neutralize(ui)
+        ui.close()
+        kbd.close()
+
+
 def replay_route(route_path: Path, start_delay: float, dry_run: bool, frames_dir: Path | None) -> int:
     data = validate_route(route_path)
     events = sorted(data["events"], key=lambda item: float(item["t"]))
     checkpoints = sorted(float(t) for t in data.get("checkpoints", []))
-
     if dry_run:
         print(f"[autopilot dry-run] validated {len(events)} events and {len(checkpoints)} checkpoints in {route_path.name}")
         return 0
-
     if UInput is None:
         print("python-evdev is required for live uinput replay", file=sys.stderr)
         return 1
-
     ui = UInput(
         xbox_capabilities(),
         name="Microsoft X-Box 360 pad",
@@ -95,24 +349,18 @@ def replay_route(route_path: Path, start_delay: float, dry_run: bool, frames_dir
                 elapsed = time.monotonic() - t0
                 if cp_idx < len(checkpoints) and elapsed >= checkpoints[cp_idx]:
                     if frames_dir is not None:
-                        marker = frames_dir / f"checkpoint_{cp_idx:02d}.marker"
-                        marker.write_text(f"{elapsed:.3f}\n", encoding="utf-8")
+                        (frames_dir / f"checkpoint_{cp_idx:02d}.marker").write_text(f"{elapsed:.3f}\n", encoding="utf-8")
                     cp_idx += 1
                 remaining = target - elapsed
                 if remaining <= 0:
                     break
                 time.sleep(min(remaining, 0.01))
-
-            ev_type = getattr(e, ev["type"])
-            ev_code = getattr(e, ev["code"])
-            ui.write(ev_type, ev_code, int(ev["value"]))
+            ui.write(getattr(e, ev["type"]), getattr(e, ev["code"]), int(ev["value"]))
             ui.syn()
     finally:
-        # Neutralize all axes & triggers before tearing down virtual pad.
-        for axis in (e.ABS_X, e.ABS_Y, e.ABS_RX, e.ABS_RY, e.ABS_Z, e.ABS_RZ):
-            ui.write(e.EV_ABS, axis, 0)
-        ui.syn()
+        neutralize(ui)
         ui.close()
+        kbd.close()
     return 0
 
 
@@ -121,20 +369,12 @@ def record_route(out_path: Path, device_path: str | None, duration: float) -> in
         print("python-evdev is required for recording", file=sys.stderr)
         return 1
     devices = [evdev.InputDevice(p) for p in evdev.list_devices()]
-    target = None
-    if device_path:
-        target = evdev.InputDevice(device_path)
-    else:
-        for dev in devices:
-            caps = dev.capabilities()
-            if e.EV_ABS in caps and e.EV_KEY in caps:
-                target = dev
-                break
+    target = evdev.InputDevice(device_path) if device_path else next(
+        (d for d in devices if e.EV_ABS in d.capabilities() and e.EV_KEY in d.capabilities()), None
+    )
     if target is None:
         print("No physical gamepad found to record from.", file=sys.stderr)
         return 1
-
-    print(f"Recording {duration:.0f}s from {target.name} ({target.path}) -> {out_path}")
     recorded = []
     t0 = time.monotonic()
     for ev in target.read_loop():
@@ -144,20 +384,16 @@ def record_route(out_path: Path, device_path: str | None, duration: float) -> in
         if ev.type not in (e.EV_KEY, e.EV_ABS):
             continue
         type_name = "EV_KEY" if ev.type == e.EV_KEY else "EV_ABS"
-        code_map = e.KEY if ev.type == e.EV_KEY else e.ABS
-        code_name = code_map.get(ev.code)
+        code_name = (e.KEY if ev.type == e.EV_KEY else e.ABS).get(ev.code)
         if isinstance(code_name, list):
             code_name = code_name[0]
-        if not code_name:
-            continue
-        recorded.append({"t": round(elapsed, 4), "type": type_name, "code": code_name, "value": int(ev.value)})
-
+        if code_name:
+            recorded.append({"t": round(elapsed, 4), "type": type_name, "code": code_name, "value": int(ev.value)})
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps({"name": out_path.stem, "duration": duration, "checkpoints": [10, 25, 40, 55], "events": recorded}, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(f"Saved {len(recorded)} events to {out_path}")
     return 0
 
 
@@ -165,13 +401,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Infinite Autolab deterministic virtual Xbox controller")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_rep = sub.add_parser("replay", help="Replay a recorded route JSON")
+    p_rep = sub.add_parser("replay")
     p_rep.add_argument("route", type=Path)
     p_rep.add_argument("--start-delay", type=float, default=0.0)
     p_rep.add_argument("--dry-run", action="store_true")
     p_rep.add_argument("--frames-dir", type=Path, default=None)
 
-    p_rec = sub.add_parser("record", help="Record a new route JSON from a physical gamepad")
+    p_wb = sub.add_parser("world-bench")
+    p_wb.add_argument("--run-dir", type=Path, required=True)
+    p_wb.add_argument("--route", type=Path, required=True)
+    p_wb.add_argument("--max-warmup", type=float, default=360.0)
+    p_wb.add_argument("--downtown", action="store_true")
+    p_wb.add_argument("--visible", action="store_true")
+
+    p_rec = sub.add_parser("record")
     p_rec.add_argument("output", type=Path)
     p_rec.add_argument("--device", type=str, default=None)
     p_rec.add_argument("--duration", type=float, default=60.0)
@@ -179,6 +422,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "replay":
         return replay_route(args.route, args.start_delay, args.dry_run, args.frames_dir)
+    if args.cmd == "world-bench":
+        return run_world_bench(args.run_dir, args.route, args.max_warmup, args.downtown, args.visible)
     return record_route(args.output, args.device, args.duration)
 
 

@@ -88,8 +88,47 @@ def parse_infinite_ipc(run_dir: Path) -> dict | None:
     }
 
 
+def parse_inworld_samples(run_dir: Path) -> dict | None:
+    p = run_dir / "inworld_samples.json"
+    if not p.is_file():
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    snaps = data.get("snapshots") or []
+    raw_us = [u for u in (data.get("raw_frame_us") or []) if u > 0]
+    if not snaps:
+        return None
+    if raw_us:
+        raw_us.sort()
+        n = len(raw_us)
+        avg_ms = (sum(raw_us) / n) / 1000.0
+        p1_ms = raw_us[min(n - 1, int(n * 0.99))] / 1000.0
+        p01_ms = raw_us[min(n - 1, int(n * 0.999))] / 1000.0
+        max_ms = raw_us[-1] / 1000.0
+        samples = n
+    else:
+        avg_ms = sum(s["frame_ms"] for s in snaps) / len(snaps)
+        p1_ms = max(s["p99_ms"] for s in snaps)
+        p01_ms = max(s["p999_ms"] for s in snaps)
+        max_ms = max(s["max_ms"] for s in snaps)
+        samples = len(snaps)
+    return {
+        "source": "inworld_ipc",
+        "in_world_reached": bool(data.get("in_world_reached")),
+        "peak_draws_per_frame": int(data.get("peak_draws_per_frame", 0)),
+        "samples": samples,
+        "avg_fps": round(1000.0 / max(avg_ms, 0.1), 2),
+        "p1_low_fps": round(1000.0 / max(p1_ms, 0.1), 2),
+        "p01_low_fps": round(1000.0 / max(p01_ms, 0.1), 2),
+        "max_hitch_ms": round(max_ms, 2),
+        "vram_peak_mb": float(max(s["vram_used_mb"] for s in snaps)),
+        "gpu_busy_avg_pct": round(sum(s["gpu_busy_pct"] for s in snaps) / len(snaps), 1),
+        "blas_compacted_mb": int(max(s["blas_compacted_mb"] for s in snaps)),
+        "barriers_coalesced_avg": round(sum(s["barriers_coalesced"] for s in snaps) / len(snaps), 1),
+    }
+
+
 def score_run(run_dir: Path) -> dict:
-    perf = parse_mangohud_csv(run_dir) or parse_infinite_ipc(run_dir) or {
+    perf = parse_inworld_samples(run_dir) or parse_mangohud_csv(run_dir) or parse_infinite_ipc(run_dir) or {
         "source": "none",
         "samples": 0,
         "avg_fps": 0.0,
@@ -120,11 +159,17 @@ def score_run(run_dir: Path) -> dict:
     result = {
         "run_dir": str(run_dir),
         "source": perf["source"],
+        "in_world_reached": perf.get("in_world_reached", False),
+        "peak_draws_per_frame": perf.get("peak_draws_per_frame", 0),
+        "samples": perf.get("samples", 0),
         "avg_fps": perf["avg_fps"],
         "p1_low_fps": perf["p1_low_fps"],
         "p01_low_fps": perf["p01_low_fps"],
         "max_hitch_ms": perf["max_hitch_ms"],
         "vram_peak_mb": perf["vram_peak_mb"],
+        "gpu_busy_avg_pct": perf.get("gpu_busy_avg_pct", 0.0),
+        "blas_compacted_mb": perf.get("blas_compacted_mb", 0),
+        "barriers_coalesced_avg": perf.get("barriers_coalesced_avg", 0.0),
         "crash_or_hang": crash_or_hang,
         "visual_anomalies": anomalies,
         "composite_score": composite,

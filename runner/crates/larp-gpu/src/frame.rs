@@ -131,6 +131,11 @@ impl FrameClock {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
         }
+        // Honor Infinite's >60 FPS raw/high-refresh override when configured.
+        if let Some(fps) = self.configured_fps && fps > 60 {
+            let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+            return Duration::from_micros(us);
+        }
         // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
         // configured 40 FPS at boot and on later display commits (#1023).
         match asked_us {
