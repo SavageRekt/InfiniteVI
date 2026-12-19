@@ -18,6 +18,16 @@ pub(crate) fn release_held() -> bool {
 // Allocate the padded locks directly on the heap (256 KiB at most).
 const STRIPES: usize = 4096;
 
+#[inline]
+fn stripe_at(index: u32, len: usize) -> usize {
+    if len == STRIPES {
+        // Spread power-of-two descriptor strides evenly across all 4,096 cache-aligned locks.
+        (index.wrapping_mul(0x9e37_79b1) >> (u32::BITS - STRIPES.ilog2())) as usize
+    } else {
+        index as usize % len
+    }
+}
+
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
 
@@ -65,23 +75,21 @@ impl Made {
     }
 
     pub(crate) fn lock(&self, index: u32) -> MadeSlot<'_> {
-        let index = index as usize;
         match self {
-            Self::Single(keys) => MadeSlot::Single(lock(keys), index),
+            Self::Single(keys) => MadeSlot::Single(lock(keys), index as usize),
             Self::Striped(table) => MadeSlot::Striped {
-                _lock: lock(&table.locks[index % STRIPES].0),
-                key: &table.keys[index],
+                _lock: lock(&table.locks[stripe_at(index, table.locks.len())].0),
+                key: &table.keys[index as usize],
             },
         }
     }
 
     pub(crate) fn try_lock(&self, index: u32) -> Option<MadeSlot<'_>> {
-        let index = index as usize;
         match self {
-            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index)),
+            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index as usize)),
             Self::Striped(table) => Some(MadeSlot::Striped {
-                _lock: try_lock(&table.locks[index % STRIPES].0)?,
-                key: &table.keys[index],
+                _lock: try_lock(&table.locks[stripe_at(index, table.locks.len())].0)?,
+                key: &table.keys[index as usize],
             }),
         }
     }
@@ -115,7 +123,7 @@ mod made_tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(made.try_lock(0).is_none());
-                assert!(made.try_lock(STRIPES as u32).is_none());
+                assert!(made.try_lock(STRIPES as u32).is_some());
                 made.try_lock(1).expect("independent slot").set(123);
             });
         });
