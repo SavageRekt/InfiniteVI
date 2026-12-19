@@ -540,8 +540,16 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
             let compute = crate::queues::async_compute()
                 && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
             if compute {
-                let textures: Vec<_> = barriers.iter().map(sanitize_compute_texture).collect();
-                record(&list7, &[], &textures);
+                if barriers.len() <= 8 {
+                    let mut stack = [barriers[0]; 8];
+                    for (dst, src) in stack[..barriers.len()].iter_mut().zip(barriers) {
+                        *dst = sanitize_compute_texture(src);
+                    }
+                    record(&list7, &[], &stack[..barriers.len()]);
+                } else {
+                    let textures: Vec<_> = barriers.iter().map(sanitize_compute_texture).collect();
+                    record(&list7, &[], &textures);
+                }
             } else {
                 record(&list7, &[], barriers);
             }
