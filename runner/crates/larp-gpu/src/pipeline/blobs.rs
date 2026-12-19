@@ -712,8 +712,20 @@ impl Attempt<'_> {
         desc: larp_shader::emit::host::PipelineDesc<'_>,
     ) -> windows::core::Result<ID3D12PipelineState> {
         let mode = if self.cached.is_some() { "load" } else { "make" };
+        let diag_began = crate::diag::enabled().then(Instant::now);
         // SAFETY: the caller supplies a live descriptor for this attempt.
-        unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
+        let result = unsafe { super::host::compiler_guard::create(desc, self.name, mode) };
+        if let Some(began) = diag_began {
+            let ms = began.elapsed().as_secs_f64() * 1e3;
+            let name = self.name;
+            crate::diag::record_event(
+                crate::diag::DiagKind::Pso,
+                "pipeline/blobs.rs:Attempt::create",
+                ms,
+                || format!("mode={mode} name={name}"),
+            );
+        }
+        result
     }
 }
 

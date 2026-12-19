@@ -80,6 +80,7 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+pub(crate) mod diag;
 mod draw;
 mod drivercache;
 pub mod dxgi;

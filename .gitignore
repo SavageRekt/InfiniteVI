@@ -1,10 +1,4 @@
 runner/target/
 launcher/target/
-tools/autolab/results/
-tools/autolab/shared-cache/
-tools/autolab/shared-dlss/
-tools/autolab/saves/
-tools/autolab/mods/
-tools/autolab/downtown-plugin/target/
 *.profdata
 *.profraw

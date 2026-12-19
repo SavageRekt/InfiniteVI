@@ -2274,7 +2274,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        let debug = crate::diag::enabled() || std::env::var_os("LARP_D3D12_DEBUG").is_some();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -12335,6 +12335,7 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12 debug layer: {text}");
+                    crate::diag::record_d3d12_message(m.ID.0, m.Severity.0, text);
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -15776,6 +15777,9 @@ impl Meter {
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
+        if crate::diag::enabled() {
+            crate::diag::on_frame_present(now);
+        }
         crate::cardzones::frame();
         // Infinite closed-loop frame pacing & per-frame IPC ring recording.
         {

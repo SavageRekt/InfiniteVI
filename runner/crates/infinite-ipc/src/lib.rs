@@ -20,7 +20,7 @@ pub const ACTIVE_SHADER_SLOTS: usize = 8;
 pub const SNAPSHOT_WIRE_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + (10 * 4) + (4 * 4) + (6 * 4) + (FRAME_RING_LEN * 4) + (ACTIVE_SHADER_SLOTS * 8) + 8;
 
 /// Structured live metrics published by `infinite.exe` and consumed by
-/// `infinite-launcher` and `tools/autolab/`.
+/// `infinite-launcher` and external benchmark/QA tooling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetrySnapshot {
     pub seq: u64,

@@ -153,6 +153,7 @@ fn slot() -> Option<&'static Slot> {
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
+    diag: Option<(Doing, u64, std::time::Instant)>,
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
@@ -182,6 +183,15 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let Some((what, arg, began)) = self.diag.take() {
+            let ms = began.elapsed().as_secs_f64() * 1e3;
+            crate::diag::record_event(
+                crate::diag::DiagKind::Stall,
+                "stall.rs:doing",
+                ms,
+                || format!("{what:?} arg={arg:#x}"),
+            );
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -195,8 +205,10 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let diag = (crate::diag::enabled() && !matches!(what, Doing::Nothing | Doing::Idle))
+        .then(|| (what, arg, std::time::Instant::now()));
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, diag, zone };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -204,7 +216,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), diag, zone }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

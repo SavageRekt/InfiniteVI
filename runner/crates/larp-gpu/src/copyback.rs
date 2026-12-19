@@ -225,6 +225,7 @@ pub(crate) fn behind<'a>(
     tail: &mut Option<SubmissionTail<'a>>,
 ) {
     let Some(&last) = runs.last() else { return };
+    let diag_began = crate::diag::enabled().then(std::time::Instant::now);
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
@@ -269,10 +270,21 @@ pub(crate) fn behind<'a>(
     crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
+    let kept_count = kept.len();
+    let buffer_count = buffer_copies.len();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    }
+    if let Some(began) = diag_began {
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        crate::diag::record_event(
+            crate::diag::DiagKind::Copyback,
+            "copyback.rs:behind",
+            ms,
+            || format!("textures={kept_count} buffers={buffer_count}"),
+        );
     }
 }
 
