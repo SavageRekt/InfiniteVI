@@ -806,7 +806,7 @@ pub fn install_prebuilt_save(cfg: &AppConfig, save: &PrebuiltSave) -> Result<(St
         let encoded = url_encode_filename(save.filename);
         let url = format!("https://raw.githubusercontent.com/isaac-btw/AmericasLauncher/main/saves/{encoded}");
         let resp = ureq::get(&url)
-            .set("User-Agent", "InfiniteLauncher/0.5")
+            .set("User-Agent", concat!("Infinite/", env!("CARGO_PKG_VERSION")))
             .call()
             .map_err(|e| format!("Download '{}': {e}", save.label))?;
         let mut bytes = Vec::new();

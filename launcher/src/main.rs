@@ -55,7 +55,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([920.0, 600.0])
-        .with_title("Infinite Launcher")
+        .with_title("Infinite")
         .with_app_id("infinite-launcher");
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -67,7 +67,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Infinite Launcher",
+        "Infinite",
         options,
         Box::new(move |cc| Ok(Box::new(LauncherApp::new(directives, cc.egui_ctx.clone())))),
     )

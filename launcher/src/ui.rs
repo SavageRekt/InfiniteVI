@@ -918,6 +918,127 @@ impl LauncherApp {
         ];
     }
 
+    fn stop_game(&mut self) {
+        if let Some(mut c) = self.running.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.kill();
+        }
+        self.confirm_stop = false;
+    }
+
+    fn restart_game(&mut self) {
+        self.stop_game();
+        self.start_game();
+    }
+
+    fn render_live_ipc_card(&mut self, ui: &mut Ui, pal: &Palette) {
+        let data_dir = self.config.install_dir.join("data");
+        let live_ipc = crate::ipc::read_live_telemetry(&data_dir);
+        let crash_rep = crate::ipc::read_crash_report(&data_dir);
+        let running = self.is_running();
+        if let Some(ref snap) = live_ipc {
+            let connected = running || snap.is_fresh(5_000);
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Infinite Live IPC").size(13.5).color(pal.text));
+                    ui.label(
+                        RichText::new(if connected { "● Connected" } else { "○ Last Session" })
+                            .size(12.0)
+                            .color(if connected { pal.success } else { pal.muted }),
+                    );
+                    let parity_lbl = match snap.parity_mode() {
+                        2 => "1:1 Xbox",
+                        1 => "Balanced",
+                        _ => "Perf+",
+                    };
+                    let p1_fps = if snap.p99_ms > 0.1 { 1000.0 / snap.p99_ms } else { snap.fps };
+                    let rt_lbl = format!(
+                        "RT: BLAS -{} MB{}",
+                        snap.blas_compacted_mb,
+                        if snap.ser_active() { " + SER" } else { "" },
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} fps ({:.1} ms)  •  1% Low {:.1} fps  •  Max {:.1} ms  •  VRAM {}/{} MB (P{})  •  {rt_lbl}  •  Barriers -{}  •  VKD3D 3.2+: {}  •  {}",
+                            snap.fps,
+                            snap.frame_ms,
+                            p1_fps,
+                            snap.max_ms,
+                            snap.vram_used_mb,
+                            snap.vram_budget_mb,
+                            snap.vram_pressure(),
+                            snap.barriers_coalesced,
+                            if snap.vkd3d_fast_path() { "ON" } else { "OFF" },
+                            parity_lbl,
+                        ))
+                        .size(12.0)
+                        .color(pal.accent_b),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pill(ui, "Live: Perf+", snap.parity_mode() == 0, pal).clicked() {
+                        let _ = crate::ipc::write_live_control(
+                            &data_dir,
+                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(0), ..Default::default() },
+                        );
+                    }
+                    if pill(ui, "Live: 1:1 Xbox", snap.parity_mode() == 2, pal).clicked() {
+                        let _ = crate::ipc::write_live_control(
+                            &data_dir,
+                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(2), ..Default::default() },
+                        );
+                    }
+                    if running {
+                        if pill(ui, "Restart Game", false, pal)
+                            .on_hover_text("Stop the running infinite.exe process and relaunch cleanly.")
+                            .clicked()
+                        {
+                            self.restart_game();
+                        }
+                        if pill(ui, "Stop", false, pal)
+                            .on_hover_text("Terminate the running infinite.exe process.")
+                            .clicked()
+                        {
+                            self.stop_game();
+                        }
+                    }
+                });
+            });
+        } else if running {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Infinite Live IPC").size(13.5).color(pal.text));
+                    ui.label(RichText::new("● Running (waiting for telemetry snapshot...)").size(12.0).color(pal.accent_b));
+                    if pill(ui, "Restart Game", false, pal).clicked() {
+                        self.restart_game();
+                    }
+                    if pill(ui, "Stop", false, pal).clicked() {
+                        self.stop_game();
+                    }
+                });
+            });
+        }
+        if let Some(ref rep) = crash_rep {
+            ui.add_space(6.0);
+            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Crash & Hitch Doctor: {} ({:.1} ms @ frame {}, cause: {}, VRAM {}/{} MB, PSOs pending: {})",
+                        rep.kind, rep.spike_ms, rep.frame_index, rep.cause, rep.vram_used_mb, rep.vram_budget_mb, rep.pso_pending
+                    ))
+                    .size(12.5)
+                    .color(pal.warning),
+                );
+                ui.label(RichText::new(format!("Fix: {}  —  {}", rep.remediation, rep.detail)).size(12.0).color(pal.muted));
+            });
+        }
+    }
+
     fn start_game(&mut self) {
         self.warming_shaders.store(false, Ordering::Release);
         self.confirm_stop = false;
@@ -1294,6 +1415,50 @@ impl LauncherApp {
                         }
                     }
                 });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let is_win = cfg!(target_os = "windows");
+                    let rr_ok = self.hardware.runtime_suitability(backend::UpscalerKind::DlssRr, &self.config, is_win).is_compatible();
+                    let mut quick_changed = false;
+                    let prof_lbl = self.config.profile.label();
+                    if pill(ui, prof_lbl, true, pal)
+                        .on_hover_text("Toggle active save-pack / console profile (Profile X ↔ Profile S).")
+                        .clicked()
+                    {
+                        self.config.profile = match self.config.profile {
+                            Profile::X => Profile::S,
+                            Profile::S => Profile::X,
+                        };
+                        quick_changed = true;
+                    }
+                    if pill(ui, "Saves", false, pal)
+                        .on_hover_text("Open Save Manager to pick a save pack or snapshot.")
+                        .clicked()
+                    {
+                        self.tab = Tab::Saves;
+                    }
+                    let rr_label = if self.config.dlss_rr { "Ray Recon: ON" } else { "Ray Recon: OFF" };
+                    if ui
+                        .add_enabled(rr_ok, |ui: &mut Ui| pill(ui, rr_label, self.config.dlss_rr, pal))
+                        .on_hover_text("Toggle NVIDIA DLSS Ray Reconstruction (LARP_RR=1, requires nvngx_dlssd.dll).")
+                        .clicked()
+                    {
+                        self.config.dlss_rr = !self.config.dlss_rr;
+                        quick_changed = true;
+                    }
+                    let diag_label = if self.config.diagnostics { "Diagnostics: ON" } else { "Diagnostics: OFF" };
+                    if pill(ui, diag_label, self.config.diagnostics, pal)
+                        .on_hover_text("Toggle runtime diagnostics logging (LARP_DIAG=1).")
+                        .clicked()
+                    {
+                        self.config.diagnostics = !self.config.diagnostics;
+                        quick_changed = true;
+                    }
+                    if quick_changed {
+                        backend::write_options(&self.config);
+                        self.config.save();
+                    }
+                });
                 if !self.preset_status.is_empty() {
                     ui.add_space(6.0);
                     ui.label(RichText::new(&self.preset_status).size(12.0).color(pal.success));
@@ -1530,72 +1695,7 @@ impl LauncherApp {
                             );
                         }
                         // Infinite-IPC Live Telemetry & Crash Doctor card (works natively on Windows & Linux/Proton).
-        let data_dir = self.config.install_dir.join("data");
-        let live_ipc = crate::ipc::read_live_telemetry(&data_dir);
-        let crash_rep = crate::ipc::read_crash_report(&data_dir);
-        if let Some(ref snap) = live_ipc {
-            ui.add_space(6.0);
-            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Infinite Live IPC").size(13.5).color(pal.text));
-                    let parity_lbl = match snap.parity_mode() {
-                        2 => "1:1 Xbox",
-                        1 => "Balanced",
-                        _ => "Perf+",
-                    };
-                    let p1_fps = if snap.p99_ms > 0.1 { 1000.0 / snap.p99_ms } else { snap.fps };
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.1} fps ({:.1} ms)  •  1% Low {:.1} fps  •  Max {:.1} ms  •  VRAM {}/{} MB (P{})  •  BLAS -{} MB  •  Barriers -{}  •  VKD3D 3.2+: {}  •  {}",
-                            snap.fps,
-                            snap.frame_ms,
-                            p1_fps,
-                            snap.max_ms,
-                            snap.vram_used_mb,
-                            snap.vram_budget_mb,
-                            snap.vram_pressure(),
-                            snap.blas_compacted_mb,
-                            snap.barriers_coalesced,
-                            if snap.vkd3d_fast_path() { "ON" } else { "OFF" },
-                            parity_lbl,
-                        ))
-                        .size(12.0)
-                        .color(pal.accent_b),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if pill(ui, "Live: Perf+", snap.parity_mode() == 0, pal).clicked() {
-                        let _ = crate::ipc::write_live_control(
-                            &data_dir,
-                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(0), ..Default::default() },
-                        );
-                    }
-                    if pill(ui, "Live: 1:1 Xbox", snap.parity_mode() == 2, pal).clicked() {
-                        let _ = crate::ipc::write_live_control(
-                            &data_dir,
-                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(2), ..Default::default() },
-                        );
-                    }
-                });
-            });
-        }
-        if let Some(ref rep) = crash_rep {
-            ui.add_space(6.0);
-            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!(
-                        "Crash & Hitch Doctor: {} ({:.1} ms @ frame {}, cause: {}, VRAM {}/{} MB, PSOs pending: {})",
-                        rep.kind, rep.spike_ms, rep.frame_index, rep.cause, rep.vram_used_mb, rep.vram_budget_mb, rep.pso_pending
-                    ))
-                    .size(12.5)
-                    .color(pal.warning),
-                );
-                ui.label(RichText::new(format!("Fix: {}  —  {}", rep.remediation, rep.detail)).size(12.0).color(pal.muted));
-            });
-        }
+        self.render_live_ipc_card(ui, pal);
         if !self.telemetry.samples.is_empty() {
                             ui.label(
                                 RichText::new(format!(
@@ -2397,8 +2497,8 @@ impl LauncherApp {
                     || self.hardware.runtime_suitability(backend::UpscalerKind::DlssNrCompat, &self.config, is_win).is_compatible();
                 let fw_ok = self.hardware.runtime_suitability(backend::UpscalerKind::DlssLateWarp, &self.config, is_win).is_compatible();
 
-                ui.label(RichText::new("HDR / DLSS RR").color(pal.muted))
-                    .on_hover_text("Enable HDR output (LARP_HDR) or NVIDIA DLSS Ray Reconstruction (LARP_RR, requires nvngx_dlssd.dll).");
+                ui.label(RichText::new("HDR / DLSS RR / Diag").color(pal.muted))
+                    .on_hover_text("Enable HDR output (LARP_HDR), NVIDIA DLSS Ray Reconstruction (LARP_RR, requires nvngx_dlssd.dll), or runtime diagnostics (LARP_DIAG=1).");
                 ui.horizontal(|ui| {
                     changed |= toggle_switch(ui, &mut self.config.hdr, animated, pal);
                     ui.label(RichText::new("HDR").size(12.5).color(pal.text));
@@ -2407,6 +2507,9 @@ impl LauncherApp {
                         changed |= toggle_switch(ui, &mut self.config.dlss_rr, animated, pal);
                         ui.label(RichText::new("DLSS RR").size(12.5).color(if rr_ok { pal.text } else { pal.muted }));
                     });
+                    ui.add_space(8.0);
+                    changed |= toggle_switch(ui, &mut self.config.diagnostics, animated, pal);
+                    ui.label(RichText::new("Diagnostics").size(12.5).color(pal.text));
                 });
                 ui.end_row();
 
@@ -3328,72 +3431,7 @@ impl LauncherApp {
             });
         });
         // Infinite-IPC Live Telemetry & Crash Doctor card (works natively on Windows & Linux/Proton).
-        let data_dir = self.config.install_dir.join("data");
-        let live_ipc = crate::ipc::read_live_telemetry(&data_dir);
-        let crash_rep = crate::ipc::read_crash_report(&data_dir);
-        if let Some(ref snap) = live_ipc {
-            ui.add_space(6.0);
-            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Infinite Live IPC").size(13.5).color(pal.text));
-                    let parity_lbl = match snap.parity_mode() {
-                        2 => "1:1 Xbox",
-                        1 => "Balanced",
-                        _ => "Perf+",
-                    };
-                    let p1_fps = if snap.p99_ms > 0.1 { 1000.0 / snap.p99_ms } else { snap.fps };
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.1} fps ({:.1} ms)  •  1% Low {:.1} fps  •  Max {:.1} ms  •  VRAM {}/{} MB (P{})  •  BLAS -{} MB  •  Barriers -{}  •  VKD3D 3.2+: {}  •  {}",
-                            snap.fps,
-                            snap.frame_ms,
-                            p1_fps,
-                            snap.max_ms,
-                            snap.vram_used_mb,
-                            snap.vram_budget_mb,
-                            snap.vram_pressure(),
-                            snap.blas_compacted_mb,
-                            snap.barriers_coalesced,
-                            if snap.vkd3d_fast_path() { "ON" } else { "OFF" },
-                            parity_lbl,
-                        ))
-                        .size(12.0)
-                        .color(pal.accent_b),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if pill(ui, "Live: Perf+", snap.parity_mode() == 0, pal).clicked() {
-                        let _ = crate::ipc::write_live_control(
-                            &data_dir,
-                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(0), ..Default::default() },
-                        );
-                    }
-                    if pill(ui, "Live: 1:1 Xbox", snap.parity_mode() == 2, pal).clicked() {
-                        let _ = crate::ipc::write_live_control(
-                            &data_dir,
-                            &crate::ipc::LiveControl { seq: snap.seq.saturating_add(1), parity_mode: Some(2), ..Default::default() },
-                        );
-                    }
-                });
-            });
-        }
-        if let Some(ref rep) = crash_rep {
-            ui.add_space(6.0);
-            card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!(
-                        "Crash & Hitch Doctor: {} ({:.1} ms @ frame {}, cause: {}, VRAM {}/{} MB, PSOs pending: {})",
-                        rep.kind, rep.spike_ms, rep.frame_index, rep.cause, rep.vram_used_mb, rep.vram_budget_mb, rep.pso_pending
-                    ))
-                    .size(12.5)
-                    .color(pal.warning),
-                );
-                ui.label(RichText::new(format!("Fix: {}  —  {}", rep.remediation, rep.detail)).size(12.0).color(pal.muted));
-            });
-        }
+        self.render_live_ipc_card(ui, pal);
         if !self.telemetry.samples.is_empty() {
             ui.add_space(6.0);
             card().fill(pal.card).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {

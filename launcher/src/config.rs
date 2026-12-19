@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeSettings;
 
-pub const LAUNCHER_REPO: &str = "SavageRekt/infinite-launcher";
+pub const LAUNCHER_REPO: &str = "SavageRekt/InfiniteVI";
 pub const RESOLUTIONS: [&str; 12] = [
     "default",
     "3840x2160",
@@ -176,6 +176,7 @@ pub struct AppConfig {
     pub dlss_preset: String,
     pub dlss_reactive: bool,
     pub dlss_rr: bool,
+    pub diagnostics: bool,
     pub dlss_nr: bool,
     pub dlss_nr_scale: String,
     pub frame_warp: bool,
@@ -269,7 +270,7 @@ impl Default for AppConfig {
         Self {
             game_dir: PathBuf::new(),
             install_dir: default_data_dir().join("infinite"),
-            release_repo: "SavageRekt/infinite".to_string(),
+            release_repo: "SavageRekt/InfiniteVI".to_string(),
             github_token: String::new(),
             profile: Profile::X,
             frame_rate: 60,
@@ -279,6 +280,7 @@ impl Default for AppConfig {
             dlss_preset: "default".to_string(),
             dlss_reactive: false,
             dlss_rr: false,
+            diagnostics: false,
             dlss_nr: false,
             dlss_nr_scale: "100%".to_string(),
             frame_warp: false,
@@ -510,10 +512,18 @@ pub fn default_data_dir() -> PathBuf {
 
 impl AppConfig {
     pub fn load() -> Self {
-        std::fs::read_to_string(default_config_path())
+        let mut cfg = std::fs::read_to_string(default_config_path())
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let repo = cfg.release_repo.trim();
+        if repo.is_empty()
+            || repo.eq_ignore_ascii_case("SavageRekt/infinite")
+            || repo.eq_ignore_ascii_case("SavageRekt/infinite-launcher")
+        {
+            cfg.release_repo = LAUNCHER_REPO.to_string();
+        }
+        cfg
     }
 
     pub fn save(&self) {

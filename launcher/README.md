@@ -52,9 +52,9 @@ On Linux, the launcher runs the Windows D3D12 compatibility layer seamlessly thr
 
 ## Install (Prebuilt Binaries)
 
-Download from the [latest release](https://github.com/SavageRekt/infinite-launcher/releases/latest):
+Download from the [latest release](https://github.com/SavageRekt/InfiniteVI/releases/latest):
 
-- **Windows:** Download `infinite-launcher-win64.exe` and run it.
+- **Windows:** Download `InfiniteVI-win64-v0.1.0.zip`, extract it, and run `infinite-launcher.exe`.
 - **Linux:** Download `infinite-launcher-linux-x64.tar.gz`:
   ```bash
   tar -xzf infinite-launcher-linux-x64.tar.gz
@@ -77,16 +77,16 @@ Requires Rust 1.85+.
 - Arch / CachyOS / Omarchy: `sudo pacman -S --needed base-devel libxkbcommon wayland mesa`
 - Debian / Ubuntu: `sudo apt install build-essential libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgtk-3-dev`
 ```bash
-git clone https://github.com/SavageRekt/infinite-launcher.git
-cd infinite-launcher
+git clone https://github.com/SavageRekt/InfiniteVI.git
+cd InfiniteVI/launcher
 cargo build --release
 ./target/release/infinite-launcher
 ```
 
 **Windows** (Rust via [rustup](https://rustup.rs) + Visual Studio C++ Build Tools)
 ```powershell
-git clone https://github.com/SavageRekt/infinite-launcher.git
-cd infinite-launcher
+git clone https://github.com/SavageRekt/InfiniteVI.git
+cd InfiniteVI/launcher
 cargo build --release
 .\target\release\infinite-launcher.exe
 ```
@@ -101,7 +101,7 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 ## Credits
 
 - **AmericasLauncher**
-- **[Infinite](https://github.com/SavageRekt/infinite)**
+- **[InfiniteVI](https://github.com/SavageRekt/InfiniteVI)**
 - **[VODKA](https://github.com/skuza-oss/vodka)**
 - **[LarpCity](https://github.com/larpcity/larp)**
 - **GimzzyLarp**

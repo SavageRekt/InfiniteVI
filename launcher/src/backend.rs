@@ -373,7 +373,7 @@ fn stream_download(
     let fname = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
     push_log(tx, LogKind::Setup, format!("Downloading {fname}..."));
 
-    let mut req = http_agent().get(url).set("User-Agent", "InfiniteLauncher/0.2");
+    let mut req = http_agent().get(url).set("User-Agent", concat!("Infinite/", env!("CARGO_PKG_VERSION")));
     if octet_stream {
         req = req.set("Accept", "application/octet-stream");
     }
@@ -641,13 +641,20 @@ pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
     let mut req = http_agent()
         .get(&url)
-        .set("User-Agent", "InfiniteLauncher/0.6")
+        .set("User-Agent", concat!("Infinite/", env!("CARGO_PKG_VERSION")))
         .set("Accept", "application/vnd.github+json");
     if let Some(tok) = token {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
     req.call()
-        .map_err(|e| format!("Release lookup failed: {e}"))?
+        .map_err(|e| {
+            let msg = format!("{e}");
+            if token.is_none() && (msg.contains("404") || msg.contains("401") || msg.contains("403")) {
+                format!("Release lookup failed ({msg}): private repo requires a GitHub token in Settings or GH_TOKEN.")
+            } else {
+                format!("Release lookup failed: {msg}")
+            }
+        })?
         .into_json::<Vec<ReleaseInfo>>()
         .map_err(|e| format!("Release parse failed: {e}"))
 }
@@ -667,9 +674,9 @@ fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
 
-    // Release zips (e.g. infinite-v0.3.0-win64.zip) often contain a top-level `bin/` directory.
+    // Release zips (e.g. InfiniteVI-win64-v0.1.0.zip) may contain a top-level `bin/` directory.
     // When extracting into `<install_dir>/bin`, strip the leading `bin/` component so files land
-    // in `<install_dir>/bin/larp.exe` instead of `<install_dir>/bin/bin/larp.exe`.
+    // in `<install_dir>/bin/infinite.exe` instead of `<install_dir>/bin/bin/infinite.exe`.
     let dest_is_bin = dest.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
     let mut has_nested_bin = false;
     let mut has_root_larp = false;
@@ -681,7 +688,7 @@ fn extract(zip_path: &Path, dest: &Path) -> Result<(), String> {
                 let mut comps = rel.components();
                 if let Some(first) = comps.next() {
                     let s = first.as_os_str().to_string_lossy();
-                    if s.eq_ignore_ascii_case("larp.exe") && comps.next().is_none() {
+                    if (s.eq_ignore_ascii_case("infinite.exe") || s.eq_ignore_ascii_case("larp.exe")) && comps.next().is_none() {
                         has_root_larp = true;
                     } else if s.eq_ignore_ascii_case("bin") {
                         has_nested_bin = true;
@@ -835,7 +842,7 @@ pub fn rollback_engine(cfg: &AppConfig, tx: &Sender<LogEntry>) -> Result<String,
     Ok(ver)
 }
 
-/// Installs a locally built `larp.exe` and `shader-replace/` pack (including all promoted
+/// Installs a locally built `infinite.exe` and `shader-replace/` pack (including all promoted
 /// `.cbvs`/`.srvs`/`.tsrvs`/`.tuavs`/`.views`/`.interface`/`.dxil` sidecars) into `install_dir/bin/`.
 pub fn install_local_build(cfg: &AppConfig, exe_src: &Path, sr_src: &Path, version_tag: &str, tx: &Sender<LogEntry>) -> Result<(), String> {
     if !exe_src.is_file() {
@@ -844,7 +851,12 @@ pub fn install_local_build(cfg: &AppConfig, exe_src: &Path, sr_src: &Path, versi
     backup_bin_for_rollback(&cfg.install_dir);
     let bin = cfg.install_dir.join("bin");
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-    std::fs::copy(exe_src, bin.join("larp.exe")).map_err(|e| format!("Copy larp.exe: {e}"))?;
+    let exe_name = exe_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| n.eq_ignore_ascii_case("infinite.exe") || n.eq_ignore_ascii_case("larp.exe"))
+        .unwrap_or("infinite.exe");
+    std::fs::copy(exe_src, bin.join(exe_name)).map_err(|e| format!("Copy {exe_name}: {e}"))?;
     if sr_src.is_dir() {
         let dst_sr = bin.join("shader-replace");
         let _ = std::fs::remove_dir_all(&dst_sr);
@@ -893,17 +905,22 @@ pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>
             return;
         }
     };
+    fn pick_zip(r: &ReleaseInfo) -> Option<(&ReleaseInfo, &ReleaseAsset)> {
+        r.assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("infinitevi-win64-") && n.ends_with(".zip")
+            })
+            .or_else(|| r.assets.iter().find(|a| a.name.to_ascii_lowercase().ends_with(".zip")))
+            .map(|a| (r, a))
+    }
     let found = match &tag {
-        Some(want) => releases
-            .iter()
-            .find(|r| r.tag_name == *want)
-            .and_then(|r| r.assets.iter().find(|a| a.name.ends_with(".zip")).map(|a| (r, a))),
-        None => releases
-            .iter()
-            .find_map(|r| r.assets.iter().find(|a| a.name.ends_with(".zip")).map(|a| (r, a))),
+        Some(want) => releases.iter().find(|r| r.tag_name == *want).and_then(pick_zip),
+        None => releases.iter().find_map(pick_zip),
     };
     let Some((rel, asset)) = found else {
-        return push_log(&tx, LogKind::Error, "No release with a .zip package was found.");
+        return push_log(&tx, LogKind::Error, "No release with an InfiniteVI-win64-*.zip package was found.");
     };
     let zip_path = cfg.install_dir.join(&asset.name);
     let (dl_url, octet) = if token.is_some() && !asset.url.is_empty() {
@@ -1001,7 +1018,7 @@ pub fn atomic_write_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// Writes options.ini beside bin\, as the package's own scripts do.
 pub fn write_options(cfg: &AppConfig) {
     let text = format!(
-        "; Written by Infinite Launcher; every line can also be edited by hand.\n\
+        "; Written by Infinite; every line can also be edited by hand.\n\
          game_dir = {}\n\
          frame_rate = {}\n\
          resolution = {}\n\
@@ -1094,6 +1111,9 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     cmd.env("LARP_DLSS_REACTIVE", if cfg.dlss_reactive { "1" } else { "0" });
     if cfg.dlss_rr {
         cmd.env("LARP_RR", "1");
+    }
+    if cfg.diagnostics {
+        cmd.env("LARP_DIAG", "1");
     }
     if cfg.dlss_nr {
         cmd.env("LARP_NEURAL_RENDERING", "1");
@@ -1781,7 +1801,7 @@ pub fn create_desktop_shortcut(cfg: &AppConfig) -> Result<PathBuf, String> {
     {
         let dest = desktop.join("infinite-launcher-play.desktop");
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName=Play Infinite\nComment=Launch directly via Infinite Launcher\nExec=\"{}\" --play --profile {prof} --exit-on-close\nTerminal=false\nCategories=Game;\n",
+            "[Desktop Entry]\nType=Application\nName=Infinite\nComment=Launch Infinite directly\nExec=\"{}\" --play --profile {prof} --exit-on-close\nIcon=infinite\nTerminal=false\nCategories=Game;\n",
             exe.display()
         );
         std::fs::write(&dest, body).map_err(|e| format!("Write shortcut failed: {e}"))?;
@@ -1895,7 +1915,13 @@ pub fn update_launcher(
             .iter()
             .find(|a| {
                 let n = a.name.to_ascii_lowercase();
-                n.ends_with(".exe") && n.contains("win")
+                n.starts_with("infinitevi-win64-") && n.ends_with(".zip")
+            })
+            .or_else(|| {
+                release.assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.ends_with(".exe") && n.contains("win")
+                })
             })
             .or_else(|| {
                 release
@@ -1903,7 +1929,7 @@ pub fn update_launcher(
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
             })
-            .ok_or_else(|| format!("Release {} has no Windows .exe asset", release.tag_name))?;
+            .ok_or_else(|| format!("Release {} has no InfiniteVI-win64-*.zip asset", release.tag_name))?;
 
         let mut new_os = current_exe.as_os_str().to_os_string();
         new_os.push(".new");
@@ -1916,14 +1942,41 @@ pub fn update_launcher(
         push_log(
             tx,
             LogKind::Setup,
-            format!("Downloading launcher {} ({})...", release.tag_name, asset.name),
+            format!("Downloading Infinite {} ({})...", release.tag_name, asset.name),
         );
         let (url, octet) = if token.is_some() && !asset.url.is_empty() {
             (asset.url.as_str(), true)
         } else {
             (asset.browser_download_url.as_str(), false)
         };
-        stream_download(url, &new_path, token, octet, asset.sha256(), true, tx)?;
+        if asset.name.to_ascii_lowercase().ends_with(".zip") {
+            let zip_path = exe_dir.join(".infinite-update.zip");
+            stream_download(url, &zip_path, token, octet, asset.sha256(), false, tx)?;
+            let file = std::fs::File::open(&zip_path).map_err(|e| format!("Open update zip: {e}"))?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Read update zip: {e}"))?;
+            let mut extracted = false;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let Some(rel) = entry.enclosed_name() else { continue };
+                let is_launcher = rel
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("infinite-launcher.exe"));
+                if is_launcher {
+                    let mut out = std::fs::File::create(&new_path).map_err(|e| format!("Write updated launcher: {e}"))?;
+                    std::io::copy(&mut entry, &mut out).map_err(|e| format!("Extract updated launcher: {e}"))?;
+                    extracted = true;
+                    break;
+                }
+            }
+            let _ = std::fs::remove_file(&zip_path);
+            if !extracted {
+                let _ = std::fs::remove_file(&new_path);
+                return Err(format!("{} did not contain infinite-launcher.exe", asset.name));
+            }
+        } else {
+            stream_download(url, &new_path, token, octet, asset.sha256(), true, tx)?;
+        }
 
         // Windows forbids overwriting a running .exe, but allows renaming it out of the way.
         if old_path.exists() {
@@ -2171,7 +2224,7 @@ pub fn export_diagnostic_bundle(
 
     // Structured hardware + settings + crash summary (Port-Gellhorn report.txt)
     let mut summary = format!(
-        "Infinite Launcher v{} Diagnostic Report\nGenerated: {}\nOS: {}\nCPU: {} ({} threads, AVX2={})\nGPU: {} ({} MiB VRAM, driver={}, laptop={})\nRAM: {} GB total ({} GB free, {} GB pagefile/swap)\nInstalled Runner: {}\nGame Version: {}\nProfile: {} | Res: {} | FPS Cap: {} | Upscaler: {} ({}) | FG: {} | Safe Mode: {}\n",
+        "Infinite v{} Diagnostic Report\nGenerated: {}\nOS: {}\nCPU: {} ({} threads, AVX2={})\nGPU: {} ({} MiB VRAM, driver={}, laptop={})\nRAM: {} GB total ({} GB free, {} GB pagefile/swap)\nInstalled Runner: {}\nGame Version: {}\nProfile: {} | Res: {} | FPS Cap: {} | Upscaler: {} ({}) | FG: {} | Safe Mode: {}\n",
         env!("CARGO_PKG_VERSION"),
         Local::now().format("%Y-%m-%d %H:%M:%S"),
         std::env::consts::OS,

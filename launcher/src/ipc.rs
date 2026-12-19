@@ -54,6 +54,22 @@ impl LiveTelemetry {
         (self.state_flags & (1 << 4)) != 0
     }
 
+    pub fn render_passes_active(&self) -> bool {
+        (self.state_flags & (1 << 5)) != 0
+    }
+
+    pub fn ser_active(&self) -> bool {
+        (self.state_flags & (1 << 6)) != 0
+    }
+
+    /// Returns true if this snapshot was written within `max_age_ms` of wall-clock now.
+    pub fn is_fresh(&self, max_age_ms: u64) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        now_ms.saturating_sub(self.timestamp_ms) <= max_age_ms
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != SNAPSHOT_WIRE_BYTES || bytes[..8] != TELEMETRY_MAGIC {
             return None;
