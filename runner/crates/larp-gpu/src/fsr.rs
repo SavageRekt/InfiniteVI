@@ -432,6 +432,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+        if title.upscale[0] > 0 && title.render[0] > 0 {
+            crate::mip_bias::set_scale(Some(title.render[0] as f32 / title.upscale[0] as f32));
+        }
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(

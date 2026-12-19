@@ -125,7 +125,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float hit = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        hit_out[id.xy] = isfinite(hit) ? max(hit, 0.0) : 0.0;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -136,7 +137,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+#if OCT24
+    if (!any(normal_texel.gba) && !any(albedo) && !any(specular)) {
+#else
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+#endif
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);

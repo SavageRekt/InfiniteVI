@@ -1,30 +1,33 @@
-//! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! `LARP_MIP_BIAS`: texture LOD bias adjustment for samplers the title makes
+//! (`CreateSampler`, `CreateSamplerX`, and root-signature static samplers).
+//! Defaults to `auto-soft` when unset; set `LARP_MIP_BIAS=off` to leave the
+//! title's descriptor untouched.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
-//!   = NativeBias + log2(render width / display width) - 1.0`): the title's
-//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR) is active
-//!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
+//!   = log2(render width / display width) - 1.0`), only while an upscaler
+//!   (DLSS/FSR/XeSS) is active (else nothing). At 720 to 1080, 1440, 2160:
+//!   -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
-//! - a number (`-1.5`, `0.5`): that offset.
+//! - a number (`-1.5`, `0.5`): that additive offset.
 //!
-//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
-//! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! In `auto` and `auto-soft`, the computed negative bias is applied as a
+//! target floor (`min(title_bias, target)`) instead of blindly stacking on top
+//! of any negative upscaler bias the title already wrote into the descriptor,
+//! preventing double-stacked under-filtering/flicker on foliage and thin wires.
+//! Explicit numeric offsets remain additive. The result is clamped to the D3D12
+//! range.
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
 //!
 //! Timing: `auto` and `auto-soft` read the active render/display ratio at the
-//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
-//! or 256 samplers, a second logs the histogram of incoming title biases and
-//! changed/kept counts, after which the enabled path is lock-free.
+//! moment `host::make` builds the sampler (`dlss`, `fsr`, and `xess` populate
+//! the ratio). Samplers created before the first upscaler reset or dispatch
+//! receive offset `0.0` until recreated. One INFO line logs the mode; once,
+//! after 30 s or 256 samplers, a second logs the histogram of incoming title
+//! biases and changed/kept counts, after which the enabled path is lock-free.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -135,32 +138,95 @@ enum Verdict {
     Point,
 }
 
-/// `desc` with `offset` added to its bias, or as it was when it is one of the
-/// kinds kept.
-fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
-    let filter = desc.Filter.0;
+/// Compute the adjusted mip bias for a sampler given its filter/LOD settings.
+/// In `Auto` / `AutoSoft`, negative targets act as a floor (`bias.min(target)`)
+/// so we do not double-stack on top of an already-biased title sampler.
+/// Explicit `Mode::Offset(v)` adds `v` directly.
+fn compute_bias(
+    filter: i32,
+    comparison: D3D12_COMPARISON_FUNC,
+    min_lod: f32,
+    max_lod: f32,
+    incoming_bias: f32,
+    mode: Mode,
+    offset: f32,
+) -> (f32, Verdict) {
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
-        Verdict::Comparison
-    } else if reduction != 0 {
-        Verdict::Reduction
-    } else if desc.MinLOD >= desc.MaxLOD {
-        Verdict::FlatLod
-    } else if filter & 0x40 == 0 && filter & 0x14 == 0 {
-        Verdict::Point
-    } else if offset == 0.0 {
-        Verdict::Same
-    } else {
-        let bias = if desc.MipLODBias.is_nan() { 0.0 } else { desc.MipLODBias };
-        let new = (bias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
-        if new == desc.MipLODBias {
-            Verdict::Same
-        } else {
-            desc.MipLODBias = new;
-            Verdict::Changed
-        }
+    if reduction == 1 || comparison != D3D12_COMPARISON_FUNC_NEVER {
+        return (incoming_bias, Verdict::Comparison);
+    }
+    if reduction != 0 {
+        return (incoming_bias, Verdict::Reduction);
+    }
+    if min_lod >= max_lod {
+        return (incoming_bias, Verdict::FlatLod);
+    }
+    if filter & 0x40 == 0 && filter & 0x14 == 0 {
+        return (incoming_bias, Verdict::Point);
+    }
+    if offset == 0.0 {
+        return (incoming_bias, Verdict::Same);
+    }
+    let bias = if incoming_bias.is_nan() { 0.0 } else { incoming_bias };
+    let target = match mode {
+        Mode::Auto | Mode::AutoSoft if offset < 0.0 => bias.min(offset),
+        _ => bias + offset,
     };
+    let new = target.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    if new == incoming_bias {
+        (incoming_bias, Verdict::Same)
+    } else {
+        (new, Verdict::Changed)
+    }
+}
+
+/// `desc` with `offset` applied to its bias (additive for explicit offsets,
+/// floor for `Auto`/`AutoSoft` negative targets), or as it was when kept.
+#[cfg(test)]
+fn apply(desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
+    apply_with_mode(desc, Mode::Offset(offset), offset)
+}
+
+fn apply_with_mode(mut desc: D3D12_SAMPLER_DESC, mode: Mode, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
+    let (new_bias, verdict) = compute_bias(
+        desc.Filter.0,
+        desc.ComparisonFunc,
+        desc.MinLOD,
+        desc.MaxLOD,
+        desc.MipLODBias,
+        mode,
+        offset,
+    );
+    if verdict == Verdict::Changed {
+        desc.MipLODBias = new_bias;
+    }
     (desc, verdict)
+}
+
+/// Adjust a root-signature static sampler's `MipLODBias` using the same rules
+/// and mode guards as dynamic samplers.
+pub(crate) fn adjust_static_bias(
+    filter: u32,
+    comparison: u32,
+    min_lod: f32,
+    max_lod: f32,
+    mip_lod_bias: f32,
+) -> f32 {
+    let mode = mode();
+    if mode == Mode::Off {
+        return mip_lod_bias;
+    }
+    let ratio = render_ratio();
+    let (out, _) = compute_bias(
+        filter as i32,
+        D3D12_COMPARISON_FUNC(comparison as i32),
+        min_lod,
+        max_lod,
+        mip_lod_bias,
+        mode,
+        offset(mode, ratio),
+    );
+    out
 }
 
 /// Bucket edges of the title's own biases (upper bounds, the last open).
@@ -217,15 +283,14 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(crate::sampler::console(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with the switch's offset on its bias.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply_with_mode(desc, mode, offset(mode, ratio));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -294,6 +359,20 @@ mod tests {
         assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
         assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
+    }
+
+    #[test]
+    fn auto_modes_floor_instead_of_double_stacking() {
+        // Title bias 0.0 -> lowered to target (-1.0)
+        let neutral = desc(|w| w[11] = 0.0f32.to_bits());
+        assert_eq!(apply_with_mode(neutral, Mode::AutoSoft, -1.0), (desc(|w| w[11] = (-1.0f32).to_bits()), Verdict::Changed));
+        // Title bias -0.5 -> floored to -1.0 (not -1.5)
+        let partial = desc(|w| w[11] = (-0.5f32).to_bits());
+        assert_eq!(apply_with_mode(partial, Mode::AutoSoft, -1.0).0.MipLODBias, -1.0);
+        // Title bias -1.5 -> already sharper than -1.0, kept as -1.5
+        let sharper = desc(|w| w[11] = (-1.5f32).to_bits());
+        assert_eq!(apply_with_mode(sharper, Mode::AutoSoft, -1.0).1, Verdict::Same);
+        assert_eq!(apply_with_mode(sharper, Mode::Auto, -2.0).0.MipLODBias, -2.0);
     }
 
     #[test]

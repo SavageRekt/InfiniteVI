@@ -644,6 +644,9 @@ pub(crate) fn dispatch(
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
+    if ctx.output[0] > 0 && d.render[0] > 0 {
+        crate::mip_bias::set_scale(Some(d.render[0] as f32 / ctx.output[0] as f32));
+    }
     Ok(())
 }
 
