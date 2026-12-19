@@ -433,8 +433,11 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// for DLAA, Ultra Quality, Quality and Balanced.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the faster transformer model tuned
+/// for Performance and Ultra Performance when `LARP_DLSS_PRESET` is Auto.
+const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -609,7 +612,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    preset: Option<u32>,
     negate_jitter: bool,
     rr_available: bool,
 }
@@ -748,21 +751,34 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
-fn preset() -> u32 {
+/// The explicit preset asked (`LARP_DLSS_PRESET`: a letter or the number),
+/// or `None` for Auto (K on DLAA/UltraQuality/Quality/Balanced, M on
+/// Performance/UltraPerformance).
+fn preset() -> Option<u32> {
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
             let v = v.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
+                return None;
+            }
             match v.parse::<u32>() {
-                Ok(n) => n,
+                Ok(n) => Some(n),
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
+                    [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+                    _ => None,
                 },
             }
         }
-        Err(_) => PRESET_K,
+        Err(_) => None,
     }
+}
+
+fn sr_preset_for_hint(explicit: Option<u32>, perf_tier: bool) -> u32 {
+    explicit.unwrap_or(if perf_tier { PRESET_M } else { PRESET_K })
+}
+
+fn sr_preset_for_quality(explicit: Option<u32>, quality: i32) -> u32 {
+    sr_preset_for_hint(explicit, matches!(quality, 0 | 3))
 }
 
 fn preset_name(preset: u32) -> String {
@@ -923,7 +939,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.map_or_else(|| "auto(K/M)".to_owned(), preset_name),
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -1337,39 +1353,37 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
+    let (feature_id, preset_val) = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        (
-            NGX_FEATURE_SUPER_SAMPLING_DENOISING,
-            [
-                c"RayReconstruction.Hint.Render.Preset.DLAA",
-                c"RayReconstruction.Hint.Render.Preset.Quality",
-                c"RayReconstruction.Hint.Render.Preset.Balanced",
-                c"RayReconstruction.Hint.Render.Preset.Performance",
-                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-            ],
-            crate::rr::preset(),
-        )
+        let rr_preset = crate::rr::preset();
+        for hint in [
+            c"RayReconstruction.Hint.Render.Preset.DLAA",
+            c"RayReconstruction.Hint.Render.Preset.Quality",
+            c"RayReconstruction.Hint.Render.Preset.Balanced",
+            c"RayReconstruction.Hint.Render.Preset.Performance",
+            c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+            c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, rr_preset);
+        }
+        (NGX_FEATURE_SUPER_SAMPLING_DENOISING, rr_preset)
     } else {
-        (
-            NGX_FEATURE_SUPER_SAMPLING,
-            [
-                c"DLSS.Hint.Render.Preset.DLAA",
-                c"DLSS.Hint.Render.Preset.Quality",
-                c"DLSS.Hint.Render.Preset.Balanced",
-                c"DLSS.Hint.Render.Preset.Performance",
-                c"DLSS.Hint.Render.Preset.UltraPerformance",
-                c"DLSS.Hint.Render.Preset.UltraQuality",
-            ],
-            ngx.preset,
-        )
+        let quality_preset = sr_preset_for_hint(ngx.preset, false);
+        let perf_preset = sr_preset_for_hint(ngx.preset, true);
+        for (hint, val) in [
+            (c"DLSS.Hint.Render.Preset.DLAA", quality_preset),
+            (c"DLSS.Hint.Render.Preset.Quality", quality_preset),
+            (c"DLSS.Hint.Render.Preset.Balanced", quality_preset),
+            (c"DLSS.Hint.Render.Preset.Performance", perf_preset),
+            (c"DLSS.Hint.Render.Preset.UltraPerformance", perf_preset),
+            (c"DLSS.Hint.Render.Preset.UltraQuality", quality_preset),
+        ] {
+            map.set_u32(hint, val);
+        }
+        (NGX_FEATURE_SUPER_SAMPLING, sr_preset_for_quality(ngx.preset, quality))
     };
-    for hint in hints {
-        map.set_u32(hint, preset_val);
-    }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)

@@ -72,9 +72,16 @@ pub(crate) fn parse(value: &str) -> Mode {
 }
 
 /// The mode configured by `LARP_MIP_BIAS` at startup.
+/// Defaults to `auto-soft` (`log2(render/display)`) when unset so upscaled
+/// frames stay crisp across NVIDIA, AMD, and Intel without over-sharpening
+/// shimmer on foliage or thin wires. Set `LARP_MIP_BIAS=off` to keep the
+/// title's native bias untouched.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| match std::env::var(SWITCH) {
+        Ok(v) if !v.trim().is_empty() => parse(&v),
+        _ => Mode::AutoSoft,
+    })
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`

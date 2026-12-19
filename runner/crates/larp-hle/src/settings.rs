@@ -211,11 +211,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => match text.trim().to_ascii_lowercase().replace('_', " ").as_str() {
+            "native" | "dlaa" => Some(1.0),
+            "ultra quality" | "ultraquality" => Some(0.77),
+            "quality" => Some(2.0 / 3.0),
+            "balanced" => Some(0.58),
+            "performance" | "perf" => Some(0.5),
+            "ultra performance" | "ultraperformance" => Some(1.0 / 3.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)),
+        },
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -332,7 +336,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),

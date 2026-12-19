@@ -1103,12 +1103,26 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
         cmd.env("LARP_UPSCALER", &cfg.upscaler);
     }
     if cfg.upscaler_scale != "default" {
-        cmd.env("LARP_UPSCALER_SCALE", &cfg.upscaler_scale);
+        let scale_val = match cfg.upscaler_scale.trim().to_ascii_lowercase().replace('_', " ").as_str() {
+            "native" | "dlaa" => "1.0".to_string(),
+            "ultra quality" | "ultraquality" => "0.77".to_string(),
+            "quality" => "0.6667".to_string(),
+            "balanced" => "0.58".to_string(),
+            "performance" | "perf" => "0.5".to_string(),
+            "ultra performance" | "ultraperformance" => "0.3333".to_string(),
+            other => other.to_string(),
+        };
+        cmd.env("LARP_UPSCALER_SCALE", scale_val);
     }
     if cfg.dlss_preset != "default" {
         cmd.env("LARP_DLSS_PRESET", &cfg.dlss_preset);
     }
     cmd.env("LARP_DLSS_REACTIVE", if cfg.dlss_reactive { "1" } else { "0" });
+    // Default cross-vendor MipLODBias (`log2(render/display)`) keeps upscaled textures crisp
+    // on NVIDIA, AMD, and Intel without triggering over-sharpened foliage/wire shimmer.
+    if !cfg.custom_env.contains("LARP_MIP_BIAS=") {
+        cmd.env("LARP_MIP_BIAS", "auto-soft");
+    }
     if cfg.dlss_rr {
         cmd.env("LARP_RR", "1");
     }
