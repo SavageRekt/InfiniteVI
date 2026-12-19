@@ -1853,12 +1853,14 @@ impl LauncherApp {
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
                     }
                 }
-                let local_exe = PathBuf::from("/home/lemniscate/Work/infinite/target/x86_64-pc-windows-msvc/release/larp.exe");
-                let local_sr = PathBuf::from("/home/lemniscate/Work/infinite/target/shader-replace");
-                if local_exe.is_file()
-                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install Local Build (v1.2.0)", false, pal).on_hover_text("Copy your locally compiled Infinite v1.2.0 runner and promoted shaders directly into bin/.")).inner.clicked()
+                let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+                let local_exe = exe_dir.as_ref().map(|d| d.join("infinite.exe"));
+                let local_sr = exe_dir.as_ref().map(|d| d.join("shader-replace"));
+                if let (Some(local_exe), Some(local_sr)) = (local_exe, local_sr)
+                    && local_exe.is_file()
+                    && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install Local Build", false, pal).on_hover_text("Copy the infinite.exe runner and shader-replace/ next to this launcher directly into bin/.")).inner.clicked()
                 {
-                    match backend::install_local_build(&self.config, &local_exe, &local_sr, "v1.2.0-local", &self.log_tx) {
+                    match backend::install_local_build(&self.config, &local_exe, &local_sr, "local", &self.log_tx) {
                         Ok(()) => self.refresh_disk_state(),
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
                     }
