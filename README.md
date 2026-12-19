@@ -1,24 +1,24 @@
 # InfiniteVI
 
-A custom Windows/Linux fork and launcher (**Infinite**) built to stop fighting shaders, hitches, and broken configs and just play the game.
+Custom Windows/Linux fork and native launcher (`Infinite`). Built to stop fighting shaders, hitches, and broken configs.
 
-It does not give a fuck, it just runs.
+No bloat, no drama—it just runs.
 
 ## Quick Start
-- Grab the latest `InfiniteVI-win64-*.zip` from **Releases**.
-- Extract it and run `infinite-launcher.exe`.
-- Point it at your files/save, flip on **Ray Reconstruction** if you don't want spray-paint cars, and play.
+1. Grab the latest `InfiniteVI-win64-*.zip` from [Releases](https://github.com/SavageRekt/InfiniteVI/releases).
+2. Extract it anywhere and run `infinite-launcher.exe`.
+3. Point it at your game files and save, turn on **Ray Reconstruction** for clean reflections, and play.
 
 ## What's Inside
-- **One window (`Infinite`):** Profile X/S switching, save manager, Ray Reconstruction (`LARP_RR`), diagnostics (`LARP_DIAG`), and live `infinite-ipc` telemetry (FPS, VRAM, RT/BLAS/SER, Stop/Restart).
-- **Drop-in layout:** `infinite.exe` and `shader-replace/` resolve straight next to the launcher.
-- **No bloat in releases:** No proprietary NVIDIA/Microsoft DLLs or junk logs bundled.
+- **`Infinite` Launcher** — Profile X/S switching, save manager, Ray Reconstruction (`LARP_RR`), diagnostics (`LARP_DIAG`), and live `infinite-ipc` telemetry (FPS, VRAM, RT/BLAS/SER, Stop/Restart).
+- **Drop-In Setup** — `infinite.exe` and `shader-replace/` resolve straight next to the launcher.
+- **Clean Releases** — No proprietary NVIDIA/Microsoft DLLs or junk logs bundled.
 
-## Credits (No-BS)
-Built on top of the hard work of the upstream ecosystem—full respect to everyone who got us here:
-- **[LarpCity (`larp`)](https://github.com/larpcity/larp)** & the original runner authors for the core D3D12 translation work.
-- **[VODKA](https://github.com/skuza-oss/vodka)**, **[CNF](https://github.com/Oryx89/cnf)**, **[VIctory](https://github.com/Marvisak/VIctory)**, and **[XCL](https://github.com/ivall/xcl)** for runtime research and tooling.
-- **[egui / eframe](https://github.com/emilk/egui)** and the Rust/open-source community keeping everything fast and clean.
+## Credits
+Built on top of the upstream ecosystem—full respect to everyone who laid the groundwork:
+- **LarpCity (`larp`) & the original runner authors** for the core D3D12 translation layer.
+- **VODKA, CNF, VIctory, and XCL** for runtime research and tooling.
+- **egui / eframe** and the Rust open-source community.
 
 ## License
 GPL-3.0-or-later — see `launcher/LICENSE` and `runner/LICENSE`.
