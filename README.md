@@ -5,9 +5,16 @@ Custom Windows/Linux fork and native launcher (`Infinite`). Built to stop fighti
 No bloat, no drama—it just runs.
 
 ## Quick Start
+
+### Windows
 1. Grab the latest `InfiniteVI-win64-*.zip` from [Releases](https://github.com/SavageRekt/InfiniteVI/releases).
 2. Extract it anywhere and run `infinite-launcher.exe`.
 3. Point it at your game files and save, turn on **Ray Reconstruction** for clean reflections, and play.
+
+### Linux (Wine / Proton)
+1. Grab `InfiniteVI-win64-*.zip` from [Releases](https://github.com/SavageRekt/InfiniteVI/releases) and extract it (or build the native Linux launcher with `cd launcher && cargo build --release`).
+2. Run `./target/release/infinite-launcher` (with Proton/Wine + VKD3D-Proton installed—the launcher detects Proton Experimental automatically and configures the isolated prefix, DXVK/VKD3D DLLs, `WINEFSYNC`/`WINEESYNC`, and `win11` app default).
+3. Point it at your game files and save, turn on **Ray Reconstruction** if supported, and play.
 
 ## What's Inside
 - **`Infinite` Launcher** — Profile X/S switching, save manager, Ray Reconstruction (`LARP_RR`), diagnostics (`LARP_DIAG`), and live `infinite-ipc` telemetry (FPS, VRAM, RT/BLAS/SER, Stop/Restart).
