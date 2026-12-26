@@ -1780,12 +1780,18 @@ pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static THIN_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() != 0 {
-        HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    if us > 0 {
+        if slot == HITCH_THIN_WAIT {
+            THIN_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+        }
+        if hitch_threshold_us() != 0 {
+            HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+        }
     }
 }
 
@@ -7160,6 +7166,22 @@ fn lander() {
     }
 }
 
+pub(crate) fn drain_landed_once() -> bool {
+    let landed = {
+        let mut line = line();
+        if line.landed.is_empty() {
+            return false;
+        }
+        std::mem::take(&mut line.landed)
+    };
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
+    for (at, lists, order) in landed {
+        crate::list::recycle(lists, &order);
+        LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    true
+}
+
 /// The thread that looks at what queues hold once something was landed
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
@@ -11386,14 +11408,16 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static SWEEP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEPT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
         if sweepfree::enabled() {
-            let calls = SWEEP_CALLS.fetch_add(1, Ordering::Relaxed);
             let now = now_ms();
             let last = SWEPT.load(Ordering::Relaxed);
-            if calls & 15 == 0 || now.saturating_sub(last) >= 50 {
+            let cur_frame = crate::frame::current();
+            let last_frame = SWEPT_FRAME.load(Ordering::Relaxed);
+            if cur_frame != last_frame || now.saturating_sub(last) >= 50 {
                 sweepfree::sweep();
                 SWEPT.store(now, Ordering::Relaxed);
+                SWEPT_FRAME.store(cur_frame, Ordering::Relaxed);
             }
         } else if !behind {
             sweep();
@@ -15822,6 +15846,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let thin_wait_ms = THIN_WAIT_MAX_US.swap(0, Ordering::Relaxed) as f32 / 1000.0;
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {
@@ -15962,7 +15987,7 @@ impl Meter {
                 max_ms,
                 cpu_submit_ms: cpu as f32,
                 gpu_wait_ms: gpu as f32,
-                thin_wait_ms: 0.0,
+                thin_wait_ms,
                 gpu_busy_pct: busy_pct as f32,
                 copy_mb_per_frame: copy_mb as f32,
                 vram_used_mb,

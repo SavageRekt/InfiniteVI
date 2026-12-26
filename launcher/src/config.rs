@@ -51,7 +51,7 @@ pub const SUBRENDER_WORKERS: [(u8, &str); 5] = [
     (8, "8 threads"),
 ];
 pub const ANISOTROPY_VALUES: [(&str, &str); 4] = [
-    ("default", "Default (Game)"),
+    ("default", "Default (16x Floor)"),
     ("4", "4x Floor"),
     ("8", "8x Floor"),
     ("16", "16x Floor"),
@@ -379,6 +379,8 @@ impl AppConfig {
         self.residency_priority = true;
         self.record_order = true;
         self.hair_tile_shadows = true;
+        self.dlss_reactive = true;
+        self.anisotropy = "16".into();
         self.card_budget_mb = "default".into();
         match preset {
             PerfPreset::Native4k60 => {
@@ -443,6 +445,7 @@ impl AppConfig {
                 self.frame_generation = "off".into();
                 self.reflex = "on".into();
                 self.texture_detail = "1".into();
+                self.anisotropy = "8".into();
                 self.stream_budget = "2000".into();
                 self.heap_ahead = false;
             }

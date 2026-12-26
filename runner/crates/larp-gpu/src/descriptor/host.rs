@@ -1516,7 +1516,23 @@ impl HostHeap {
             first.map(|index| (self.dynamic_base + index as u32, n))
         };
         let preferred = batch_size(n, preferred, free, self.dynamic);
-        let Some((first, n)) = take(preferred).or_else(|| (preferred != n).then(|| take(n)).flatten()) else {
+        let Some((first, n)) = take(preferred)
+            .or_else(|| (preferred != n).then(|| take(n)).flatten())
+            .or_else(|| {
+                // Completed GPU flights sitting in `line.landed` hold dynamic
+                // descriptor ranges until the background lander recycles them.
+                // Drain them synchronously once before giving up on a draw.
+                drop(guard);
+                if !crate::host::drain_landed_once() {
+                    return None;
+                }
+                let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+                (n <= free)
+                    .then(|| guard.take(n as usize).map(|index| (self.dynamic_base + index as u32, n)))
+                    .flatten()
+            })
+        else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
             #[cfg(feature = "diagnostics")]
@@ -1527,7 +1543,6 @@ impl HostHeap {
             }
             return None;
         };
-        drop(guard);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);

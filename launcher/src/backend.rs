@@ -91,6 +91,7 @@ pub fn decode_exit_code(code: i32) -> &'static str {
         0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED (GPU driver reset)",
         0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (GPU timed out / TDR)",
         0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887E_0003 => "D3D12_ERROR_INVALID_REDIST (missing/mismatched D3D12\\D3D12Core.dll)",
         0xC000_0409 => "STATUS_STACK_BUFFER_OVERRUN / FastFail (often OOM or guard abort)",
         0xC000_00FD => "STATUS_STACK_OVERFLOW",
         0xC000_0005 => "STATUS_ACCESS_VIOLATION",
@@ -118,6 +119,9 @@ pub fn diagnose_run(exit_code: Option<i32>, play_log: &Path) -> Option<CrashRepo
     let had_device_lost = lower.contains("device removed")
         || lower.contains("dxgi_error_device")
         || matches!(exit_code.map(|c| c as u32), Some(0x887A_0005 | 0x887A_0006 | 0x887A_0007));
+    let had_invalid_redist = lower.contains("0x887e0003")
+        || lower.contains("d3d12 sdk version configuration of the host exe is invalid")
+        || matches!(exit_code.map(|c| c as u32), Some(0x887E_0003));
     let had_relay_stall = lower.contains("card wait ended what=\"the relay\"")
         || lower.contains("wait on gpu fence timed out");
     let had_oom = lower.contains("out of memory") || lower.contains("e_outofmemory");
@@ -138,6 +142,15 @@ pub fn diagnose_run(exit_code: Option<i32>, play_log: &Path) -> Option<CrashRepo
         return None;
     }
 
+    if had_invalid_redist {
+        return Some(CrashReport {
+            exit_code,
+            headline: "Missing D3D12 Agility SDK (D3D12\\D3D12Core.dll)".to_string(),
+            detail: "infinite.exe requires D3D12\\D3D12Core.dll (SDK 620) in its own folder. Click Repair or launch again to auto-provision it.".to_string(),
+            suggest_safe_mode: 0,
+            world_entry_tdr: false,
+        });
+    }
     if world_entry_tdr {
         return Some(CrashReport {
             exit_code,
@@ -1152,9 +1165,7 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     if cfg.resolution != "default" {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
     }
-    if cfg.upscaler != "auto" {
-        cmd.env("LARP_UPSCALER", &cfg.upscaler);
-    }
+    cmd.env("LARP_UPSCALER", &cfg.upscaler);
     if cfg.upscaler_scale != "default" {
         let scale_val = match cfg.upscaler_scale.trim().to_ascii_lowercase().replace('_', " ").as_str() {
             "native" | "dlaa" => "1.0".to_string(),
@@ -1292,6 +1303,16 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
         cmd.env("LARP_FSR_PATH", to_wine_path(&pick_runtime("fsr")));
         cmd.env("LARP_XESS_PATH", to_wine_path(&pick_runtime("xess")));
         cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&pick_runtime("streamline")));
+        let sdl_dir = if bundled_dir.join("SDL3.dll").is_file() {
+            Some(bundled_dir)
+        } else if appdata_bin.join("SDL3.dll").is_file() {
+            Some(appdata_bin.clone())
+        } else {
+            None
+        };
+        if let Some(dir) = sdl_dir {
+            cmd.env("LARP_SDL_PATH", to_wine_path(&dir));
+        }
     } else {
         let shader_replace = appdata_bin.join("shader-replace");
         if shader_replace.exists() {
@@ -1301,6 +1322,9 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
         cmd.env("LARP_FSR_PATH", to_wine_path(&appdata_bin.join("fsr")));
         cmd.env("LARP_XESS_PATH", to_wine_path(&appdata_bin.join("xess")));
         cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&appdata_bin.join("streamline")));
+        if appdata_bin.join("SDL3.dll").is_file() {
+            cmd.env("LARP_SDL_PATH", to_wine_path(&appdata_bin));
+        }
     }
     let owned = cfg.licenses.owned_ids();
     if !owned.is_empty() {
@@ -1518,6 +1542,77 @@ fn rotate_play_logs(logs_dir: &Path) {
     }
 }
 
+/// Ensures `<exe_dir>\D3D12\D3D12Core.dll` (Agility SDK 620) and `<exe_dir>\SDL3.dll`
+/// are present beside `infinite.exe`. Copies from `cfg.install_dir/bin` when available,
+/// and downloads Microsoft's official `Microsoft.Direct3D.D3D12` 1.620.2 NuGet package
+/// (verified by SHA-256) if `D3D12Core.dll` is missing everywhere.
+pub fn ensure_windows_runtime_deps(cfg: &AppConfig, exe: &Path, tx: &Sender<LogEntry>) -> Result<(), String> {
+    const D3D12_NUGET_URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2";
+    const D3D12_CORE_SHA256: &str = "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0";
+
+    let Some(exe_dir) = exe.parent() else {
+        return Ok(());
+    };
+    let target_core = exe_dir.join("D3D12").join("D3D12Core.dll");
+    let appdata_core = cfg.install_dir.join("bin").join("D3D12").join("D3D12Core.dll");
+
+    if !target_core.is_file() {
+        let _ = std::fs::create_dir_all(exe_dir.join("D3D12"));
+        if appdata_core.is_file() && appdata_core != target_core {
+            if let Ok(()) = std::fs::copy(&appdata_core, &target_core).map(|_| ()) {
+                push_log(
+                    tx,
+                    LogKind::Setup,
+                    format!("Provisioned D3D12\\D3D12Core.dll from {} to {}.", appdata_core.display(), target_core.display()),
+                );
+            }
+        }
+        if !target_core.is_file() {
+            let tmp_zip = exe_dir.join(".tmp_d3d12_agility_1.620.2.nupkg");
+            push_log(tx, LogKind::Setup, "D3D12\\D3D12Core.dll missing — downloading Agility SDK 1.620.2 from NuGet...");
+            stream_download(D3D12_NUGET_URL, &tmp_zip, None, false, None, false, tx)?;
+            let extract_res = (|| -> Result<(), String> {
+                let file = std::fs::File::open(&tmp_zip).map_err(|e| format!("Open Agility SDK package: {e}"))?;
+                let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Read Agility SDK package: {e}"))?;
+                let mut entry = archive
+                    .by_name("build/native/bin/x64/D3D12Core.dll")
+                    .map_err(|e| format!("Agility SDK package missing D3D12Core.dll: {e}"))?;
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).map_err(|e| format!("Extract D3D12Core.dll: {e}"))?;
+                let got = {
+                    let mut h = Sha256::new();
+                    h.update(&bytes);
+                    format!("{:x}", h.finalize())
+                };
+                if got != D3D12_CORE_SHA256 {
+                    return Err(format!(
+                        "D3D12Core.dll SHA-256 mismatch (expected {D3D12_CORE_SHA256}, got {got})"
+                    ));
+                }
+                atomic_write_retry(&target_core, &bytes)
+                    .map_err(|e| format!("Write {}: {e}", target_core.display()))?;
+                Ok(())
+            })();
+            let _ = std::fs::remove_file(&tmp_zip);
+            extract_res?;
+            push_log(tx, LogKind::Info, format!("Verified and installed {}.", target_core.display()));
+        }
+    }
+
+    let target_sdl = exe_dir.join("SDL3.dll");
+    let appdata_sdl = cfg.install_dir.join("bin").join("SDL3.dll");
+    if !target_sdl.is_file() && appdata_sdl.is_file() && appdata_sdl != target_sdl {
+        if let Ok(()) = std::fs::copy(&appdata_sdl, &target_sdl).map(|_| ()) {
+            push_log(
+                tx,
+                LogKind::Setup,
+                format!("Provisioned SDL3.dll from {} to {}.", appdata_sdl.display(), target_sdl.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Starts the game through the layer and waits for it to end.
 /// Takes a deduplicated pre-play save backup when enabled, rotates logs, supports F10
 /// Restart-to-Apply (`exit code 82`), and sends a `CrashReport` if the session failed.
@@ -1530,6 +1625,11 @@ pub fn launch_game(
     let exe = cfg.larp_exe();
     if !exe.exists() {
         return push_log(&tx, LogKind::Error, "Compatibility layer is not installed yet.");
+    }
+    if cfg!(target_os = "windows") {
+        if let Err(e) = ensure_windows_runtime_deps(&cfg, &exe, &tx) {
+            return push_log(&tx, LogKind::Error, format!("Runtime dependency setup failed: {e}"));
+        }
     }
     if !cfg.game_found() {
         return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
@@ -1718,6 +1818,11 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
     if !exe.exists() {
         return push_log(&tx, LogKind::Error, "Compatibility layer is not installed yet.");
     }
+    if cfg!(target_os = "windows") {
+        if let Err(e) = ensure_windows_runtime_deps(&cfg, &exe, &tx) {
+            return push_log(&tx, LogKind::Error, format!("Runtime dependency setup failed: {e}"));
+        }
+    }
     if !cfg.game_found() {
         return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
     }
@@ -1846,6 +1951,9 @@ pub fn repair_install(cfg: AppConfig, tx: Sender<LogEntry>) {
     }
     write_options(&cfg);
     if cfg!(target_os = "windows") && cfg.larp_exe().exists() {
+        if let Err(e) = ensure_windows_runtime_deps(&cfg, &cfg.larp_exe(), &tx) {
+            push_log(&tx, LogKind::Error, format!("Could not provision Windows runtime dependencies: {e}"));
+        }
         run_nvprofile(cfg, tx.clone());
     }
     push_log(&tx, LogKind::Info, "Repair check complete.");
@@ -2656,8 +2764,13 @@ pub fn export_diagnostic_bundle(
     };
 
     // Structured hardware + settings + crash summary (Port-Gellhorn report.txt)
+    let (runner_src, runner_exe) = cfg.runner_source();
+    let runner_dir = runner_exe.parent();
+    let d3d12_core_ok = runner_dir.is_some_and(|d| d.join("D3D12").join("D3D12Core.dll").is_file());
+    let sdl3_ok = runner_dir.is_some_and(|d| d.join("SDL3.dll").is_file())
+        || cfg.install_dir.join("bin").join("SDL3.dll").is_file();
     let mut summary = format!(
-        "Infinite v{} Diagnostic Report\nGenerated: {}\nOS: {}\nCPU: {} ({} threads, AVX2={})\nGPU: {} ({} MiB VRAM, driver={}, laptop={})\nRAM: {} GB total ({} GB free, {} GB pagefile/swap)\nInstalled Runner: {}\nGame Version: {}\nProfile: {} | Res: {} | FPS Cap: {} | Upscaler: {} ({}) | FG: {} | Safe Mode: {}\n",
+        "Infinite v{} Diagnostic Report\nGenerated: {}\nOS: {}\nCPU: {} ({} threads, AVX2={})\nGPU: {} ({} MiB VRAM, driver={}, laptop={})\nRAM: {} GB total ({} GB free, {} GB pagefile/swap)\nInstalled Runner: {}\nRunner Source: {} ({})\nRuntime Deps: D3D12Core.dll={} | SDL3.dll={} | shader-replace={}\nGame Version: {}\nProfile: {} | Res: {} | FPS Cap: {} | Upscaler: {} ({}) | FG: {} | Safe Mode: {}\n",
         env!("CARGO_PKG_VERSION"),
         Local::now().format("%Y-%m-%d %H:%M:%S"),
         std::env::consts::OS,
@@ -2672,6 +2785,11 @@ pub fn export_diagnostic_bundle(
         hw.free_ram_gb,
         hw.pagefile_total_gb,
         cfg.installed_version().unwrap_or_else(|| "not installed".into()),
+        runner_src,
+        runner_exe.display(),
+        d3d12_core_ok,
+        sdl3_ok,
+        cfg.shader_replace_present(),
         cfg.game_version().unwrap_or_else(|| "unknown".into()),
         cfg.profile.label(),
         cfg.resolution,
@@ -2707,11 +2825,15 @@ pub fn export_diagnostic_bundle(
         ("crashes.log", cfg.install_dir.join("data").join("crashes.log")),
         ("stalls.log", cfg.install_dir.join("data").join("stalls.log")),
         ("options.ini", cfg.install_dir.join("options.ini")),
-        ("VERSION.txt", cfg.install_dir.join("VERSION")),
     ] {
         if let Some(txt) = read_capped_log(&path) {
             add_text(zip_name, txt);
         }
+    }
+    if AppConfig::bundled_runner_dir().is_some() {
+        add_text("VERSION.txt", format!("v{} (bundled)\n", env!("CARGO_PKG_VERSION")));
+    } else if let Some(txt) = read_capped_log(&cfg.install_dir.join("VERSION")) {
+        add_text("VERSION.txt", txt);
     }
     if let Some(tid) = crate::saves::discover_title_id(cfg) {
         let spath = cfg.install_dir.join("data").join(&tid).join("settings.ini");

@@ -75,6 +75,9 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+/// Optional runtime/INI override set via `dlss_preset` in `settings.ini` or F10.
+/// `0`: follow `LARP_DLSS_PRESET` (or Auto K/M routing); otherwise the preset number.
+static OVERRIDE_PRESET: AtomicU32 = AtomicU32::new(0);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -213,6 +216,12 @@ pub fn missing(upscaler: u32, why: &str) {
 /// reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+}
+
+/// Sets an override for the DLSS Super Resolution render preset from
+/// `settings.ini` / F10 (`None`: follow `LARP_DLSS_PRESET` / Auto K/M routing).
+pub fn ask_preset(preset: Option<u32>) {
+    OVERRIDE_PRESET.store(preset.filter(|p| (1..=15).contains(p)).unwrap_or(0), Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -751,10 +760,14 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The explicit preset asked (`LARP_DLSS_PRESET`: a letter or the number),
-/// or `None` for Auto (K on DLAA/UltraQuality/Quality/Balanced, M on
-/// Performance/UltraPerformance).
+/// The explicit preset asked (`settings.ini` / F10 override or `LARP_DLSS_PRESET`:
+/// a letter or the number), or `None` for Auto (K on DLAA/UltraQuality/Quality/Balanced,
+/// M on Performance/UltraPerformance).
 fn preset() -> Option<u32> {
+    let over = OVERRIDE_PRESET.load(Relaxed);
+    if over != 0 {
+        return Some(over);
+    }
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
             let v = v.trim();

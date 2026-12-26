@@ -88,6 +88,12 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// DLSS SR render preset (`larp_gpu::dlss`): default/Auto, M, K, J, F, E.
+    DlssPreset,
+    /// Texture mip LOD bias mode (`larp_gpu::mip_bias`): default, auto-soft, auto, off.
+    MipLodBias,
+    /// Vehicle camera auto-center mode (`larp_hle::vehicle`): default, auto, on, off.
+    VehicleCamera,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
 }
@@ -117,6 +123,9 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::DlssPreset => Some("auto"),
+            Target::MipLodBias => Some("auto-soft"),
+            Target::VehicleCamera => Some("auto"),
             Target::RainFix => Some("launcher"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
@@ -148,6 +157,9 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::DlssPreset
+            | Target::MipLodBias
+            | Target::VehicleCamera
             | Target::RainFix => false,
         }
     }
@@ -509,6 +521,32 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "NVIDIA DLSS render preset (M default for Perf, K transformer, J, F, E). Takes effect at the next frame reset.",
+        target: Target::DlssPreset,
+        choices: &[
+            c("M", 13.0),
+            c("K", 11.0),
+            c("J", 10.0),
+            c("F", 6.0),
+            c("E", 5.0),
+        ],
+        when: When::Reset,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
+        key: "mip_lod_bias",
+        page: Page::Picture,
+        label: "Upscaler mip bias",
+        about: "Negative texture Mip LOD bias when upscaling to keep textures sharp across NVIDIA, AMD, and Intel.",
+        target: Target::MipLodBias,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("auto-soft", 2.0)],
+        when: When::Now,
+        env: Some("LARP_MIP_BIAS"),
+    },
+    Setting {
         key: "upscaler_sharpener",
         page: Page::Picture,
         label: "DLSS sharpener",
@@ -810,6 +848,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "vehicle_camera",
+        page: Page::Picture,
+        label: "Driving camera",
+        about: "Vehicle camera auto-centering: on (stock), auto (holds free for 1.5s after mouse look), or off (manual).",
+        target: Target::VehicleCamera,
+        choices: &[c("auto", 0.0), c("off", 1.0), c("on", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Setting {
         key: "rain_fix",

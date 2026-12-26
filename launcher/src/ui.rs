@@ -3606,10 +3606,14 @@ impl LauncherApp {
                         .color(pal.muted),
                 );
                 ui.add_space(4.0);
-                changed |= ui
+                if ui
                     .checkbox(&mut self.config.auto_update_launcher, "Auto update InfiniteVI (runner + launcher) when opened")
                     .on_hover_text("Automatically downloads InfiniteVI-win64-*.zip and updates infinite.exe, shader-replace/, and infinite-launcher.exe together.")
-                    .changed();
+                    .changed()
+                {
+                    self.config.auto_update = self.config.auto_update_launcher;
+                    changed = true;
+                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(exe) = self.launcher_restart_exe.clone() {
@@ -3932,7 +3936,10 @@ impl LauncherApp {
                     ui.end_row();
                 });
                 ui.add_space(4.0);
-                changed |= ui.checkbox(&mut self.config.auto_update, "Auto update runtime when the launcher opens").changed();
+                if ui.checkbox(&mut self.config.auto_update, "Auto update runtime when the launcher opens").changed() {
+                    self.config.auto_update_launcher = self.config.auto_update;
+                    changed = true;
+                }
                 changed |= ui
                     .checkbox(&mut self.config.minimize_on_play, "Minimize & rest launcher during gameplay (0% CPU/GPU)")
                     .on_hover_text("Automatically minimizes the launcher when Play starts and restores it when the game exits.")

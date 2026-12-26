@@ -74,12 +74,33 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
-/// The mode configured by `LARP_MIP_BIAS` at startup.
+/// Optional runtime/INI override set via `mip_lod_bias` in `settings.ini` or F10.
+/// `0`: follow `LARP_MIP_BIAS` (or default `auto-soft`), `1`: off, `2`: auto, `3`: auto-soft.
+static OVERRIDE_MODE: AtomicU32 = AtomicU32::new(0);
+
+/// Sets an override from `settings.ini` (`None`: follow `LARP_MIP_BIAS` / default `auto-soft`).
+pub fn ask_mode(choice: Option<u32>) {
+    let val = match choice {
+        Some(0) => 1, // off
+        Some(1) => 2, // auto
+        Some(2) => 3, // auto-soft
+        _ => 0,       // default -> env or auto-soft
+    };
+    OVERRIDE_MODE.store(val, Relaxed);
+}
+
+/// The mode configured by `settings.ini` / F10 override or `LARP_MIP_BIAS` at startup.
 /// Defaults to `auto-soft` (`log2(render/display)`) when unset so upscaled
 /// frames stay crisp across NVIDIA, AMD, and Intel without over-sharpening
 /// shimmer on foliage or thin wires. Set `LARP_MIP_BIAS=off` to keep the
 /// title's native bias untouched.
 fn mode() -> Mode {
+    match OVERRIDE_MODE.load(Relaxed) {
+        1 => return Mode::Off,
+        2 => return Mode::Auto,
+        3 => return Mode::AutoSoft,
+        _ => {}
+    }
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var(SWITCH) {
         Ok(v) if !v.trim().is_empty() => parse(&v),

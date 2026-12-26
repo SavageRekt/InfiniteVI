@@ -303,6 +303,30 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .ok()
             .filter(|v| (70..=120).contains(v))
             .map(f64::from),
+        Target::DlssPreset => {
+            let t = text.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("default") {
+                None
+            } else if let Ok(n) = t.parse::<u32>() {
+                (1..=15).contains(&n).then_some(f64::from(n))
+            } else {
+                match t.to_ascii_uppercase().as_bytes() {
+                    [c @ b'A'..=b'O'] => Some(f64::from(u32::from(c - b'A') + 1)),
+                    _ => None,
+                }
+            }
+        }
+        Target::MipLodBias => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "auto" => Some(1.0),
+            "2" | "auto-soft" | "auto_soft" | "soft" => Some(2.0),
+            _ => None,
+        },
+        Target::VehicleCamera => crate::vehicle::AutoCenterMode::parse(&text).map(|m| match m {
+            crate::vehicle::AutoCenterMode::Auto => 0.0,
+            crate::vehicle::AutoCenterMode::Off => 1.0,
+            crate::vehicle::AutoCenterMode::On => 2.0,
+        }),
         Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
@@ -338,6 +362,17 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
+        Target::MipLodBias => larp_gpu::mip_bias::ask_mode(value.map(|v| v as u32)),
+        Target::VehicleCamera => {
+            use crate::vehicle::AutoCenterMode;
+            let mode = match value.map(|v| v as u32) {
+                Some(1) => AutoCenterMode::Off,
+                Some(2) => AutoCenterMode::On,
+                _ => AutoCenterMode::Auto,
+            };
+            crate::vehicle::set_auto_center_mode(mode);
+        }
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
@@ -391,6 +426,9 @@ fn ours_status(target: Target) -> String {
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::DlssPreset
+        | Target::MipLodBias
+        | Target::VehicleCamera
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -809,6 +847,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::DlssPreset
+            | Target::MipLodBias
+            | Target::VehicleCamera
             | Target::RainFix => None,
         }
     }
@@ -851,6 +892,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::DlssPreset
+            | Target::MipLodBias
+            | Target::VehicleCamera
             | Target::RainFix => {}
         }
     }
