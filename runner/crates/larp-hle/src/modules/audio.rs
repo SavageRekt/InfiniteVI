@@ -950,13 +950,22 @@ impl Xma {
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
         let start = Instant::now();
         busy.clear();
-        // Two workers own even and odd slots. A lone successful spawn owns both.
-        let partition = match workers {
-            1 => u64::MAX,
-            2 => 0x5555_5555_5555_5555_u64 << worker,
-            _ => unreachable!("unsupported XMA worker count"),
-        };
+        // Each worker owns slots `index % workers == worker` (matches `unpark_decoder_slot`).
         for (i, mask) in self.active_mask.iter().enumerate() {
+            let partition = match workers {
+                1 => u64::MAX,
+                2 => 0x5555_5555_5555_5555_u64 << worker,
+                4 => 0x1111_1111_1111_1111_u64 << worker,
+                n => {
+                    let mut bits = 0u64;
+                    let mut bit = (worker + n - (i * 64) % n) % n;
+                    while bit < 64 {
+                        bits |= 1u64 << bit;
+                        bit += n;
+                    }
+                    bits
+                }
+            };
             let mut word = mask.load(Ordering::Acquire) & partition;
             while word != 0 {
                 busy.push(i as u32 * 64 + word.trailing_zeros());
@@ -1263,15 +1272,27 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     true
 }
 
-const XMA_WORKERS: usize = 2;
+/// Maximum XMA decoder workers; actual count scales via `LARP_AUDIO_CORES` (default 4 on >=8 threads, else 2).
+const XMA_WORKERS: usize = 8;
 static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+
+fn xma_worker_count() -> usize {
+    if let Ok(raw) = std::env::var("LARP_AUDIO_CORES")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.clamp(1, XMA_WORKERS);
+    }
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    if cpus >= 8 { 4 } else { 2 }
+}
 
 /// Starts the workers on the first enabled voice and wakes the owner of this
 /// context. An unpark token also covers notifications that arrive before park.
 fn wake_decoder_slot(index: u32) {
     let threads = DECODERS.get_or_init(|| {
-        let mut threads = Vec::with_capacity(XMA_WORKERS);
-        for attempt in 0..XMA_WORKERS {
+        let target = xma_worker_count();
+        let mut threads = Vec::with_capacity(target);
+        for attempt in 0..target {
             // Number successful starts consecutively so a single worker owns
             // every context even if the first spawn fails.
             let worker = threads.len();

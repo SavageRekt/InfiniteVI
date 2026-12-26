@@ -375,11 +375,13 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-// Runtime recording only. Keep this opt-in until matched performance and
-// visual checks are complete, outside the manifest's LARP_ inputs.
+// Runtime recording only. Supports both `LARP_BATCH_DETILE` and `VODKA_BATCH_DETILE`.
 fn batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_BATCH_DETILE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_BATCH_DETILE").is_some_and(|v| v == "1")
+            || std::env::var_os("VODKA_BATCH_DETILE").is_some_and(|v| v == "1")
+    })
 }
 
 enum Command<'a, O, D> {

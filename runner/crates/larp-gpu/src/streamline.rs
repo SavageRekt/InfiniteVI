@@ -543,6 +543,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    if text.contains("setDynamicMFGParams failed with status 1") {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::warn!("Streamline: {text} (suppressing repeats; summary every 1000)");
+        } else if n.is_multiple_of(1000) {
+            tracing::debug!(count = n, "Streamline: setDynamicMFGParams failed with status 1 (repeated)");
+        }
+        return;
+    }
     match kind {
         2 => tracing::error!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),
