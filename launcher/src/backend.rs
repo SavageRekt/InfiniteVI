@@ -806,6 +806,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 pub fn has_rollback(cfg: &AppConfig) -> Option<String> {
+    if AppConfig::bundled_runner_dir().is_some() {
+        return None;
+    }
     let prev = cfg.install_dir.join("bin.previous");
     if crate::ipc::resolve_runner_exe(&prev).exists() {
         Some(
@@ -878,10 +881,16 @@ pub fn install_local_build(cfg: &AppConfig, exe_src: &Path, sr_src: &Path, versi
 
 /// Downloads a specific release (or the newest when `tag` is `None`) into the install folder.
 pub fn install_latest(cfg: AppConfig, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
-    install_release(cfg, None, tx, busy);
+    install_release(cfg, None, tx, busy, None);
 }
 
-pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>, busy: Arc<AtomicBool>) {
+pub fn install_release(
+    cfg: AppConfig,
+    tag: Option<String>,
+    tx: Sender<LogEntry>,
+    busy: Arc<AtomicBool>,
+    launcher_done_tx: Option<Sender<Result<(String, PathBuf), String>>>,
+) {
     if busy.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -920,12 +929,27 @@ pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>
         None => releases.iter().find_map(pick_zip),
     };
     let Some((rel, asset)) = found else {
-        return push_log(&tx, LogKind::Error, "No release with an InfiniteVI-win64-*.zip package was found.");
+        let msg = "No release with an InfiniteVI-win64-*.zip package was found.".to_string();
+        if let Some(done) = &launcher_done_tx {
+            let _ = done.send(Err(msg.clone()));
+        }
+        return push_log(&tx, LogKind::Error, msg);
     };
     if cfg!(target_os = "windows") {
+        let rel_tag = rel.tag_name.clone();
         match update_all_in_one(&cfg, rel, token.as_deref(), &tx) {
-            Ok(_) => push_log(&tx, LogKind::Info, format!("Updated InfiniteVI (runner + shaders + launcher) to {}.", rel.tag_name)),
-            Err(e) => push_log(&tx, LogKind::Error, e),
+            Ok(exe) => {
+                push_log(&tx, LogKind::Info, format!("Updated InfiniteVI (runner + shaders + launcher) to {rel_tag} — restart to apply."));
+                if let Some(done) = launcher_done_tx {
+                    let _ = done.send(Ok((rel_tag, exe)));
+                }
+            }
+            Err(e) => {
+                push_log(&tx, LogKind::Error, e.clone());
+                if let Some(done) = launcher_done_tx {
+                    let _ = done.send(Err(e));
+                }
+            }
         }
         return;
     }
@@ -987,10 +1011,32 @@ pub fn latest_release(repo: &str, token: Option<&str>) -> Option<ReleaseInfo> {
     fetch_releases(repo, token).ok()?.into_iter().next()
 }
 
-/// Whether `latest` is a newer version than `have` (dotted numbers, a leading v allowed).
+/// Parses a version string (with or without leading `v`/`V`, e.g. `"v0.1.4"`, `"0.1.4"`, `"v0.1.4-rc1"`)
+/// into strict `(major, minor, patch)` semver components.
+pub fn parse_semver(ver: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = ver.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next().unwrap_or(stripped);
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.trim().parse().ok()?;
+    let minor: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
+    let patch: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Whether `latest` is strictly newer than `have` using `(major, minor, patch)` semver
+/// after stripping any leading `v`/`V`.
 pub fn is_newer(latest: &str, have: &str) -> bool {
-    let nums = |s: &str| -> Vec<u64> { s.trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    nums(latest) > nums(have)
+    match (parse_semver(latest), parse_semver(have)) {
+        (Some(lat), Some(cur)) => lat > cur,
+        _ => false,
+    }
 }
 
 /// Atomically writes `data` to `path`, retrying transient `PermissionDenied`
@@ -1230,15 +1276,32 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     } else if mods_folder.exists() {
         cmd.env("LARP_MODS_DIR", to_wine_path(&mods_folder));
     }
-    let bin = root.join("bin");
-    let shader_replace = bin.join("shader-replace");
-    if shader_replace.exists() {
-        cmd.env("LARP_SHADER_REPLACE", to_wine_path(&shader_replace));
+    let appdata_bin = root.join("bin");
+    if let Some(bundled_dir) = AppConfig::bundled_runner_dir() {
+        // Bundled build: strictly use shader-replace/ next to infinite-launcher.exe;
+        // never allow a stale AppData\Local\SavageRekt\InfiniteLauncher shader-replace/ to hijack it.
+        let sr = bundled_dir.join("shader-replace");
+        if sr.is_dir() {
+            cmd.env("LARP_SHADER_REPLACE", to_wine_path(&sr));
+        }
+        let pick_runtime = |sub: &str| -> PathBuf {
+            let local = bundled_dir.join(sub);
+            if local.is_dir() { local } else { appdata_bin.join(sub) }
+        };
+        cmd.env("LARP_DLSS_PATH", to_wine_path(&pick_runtime("dlss")));
+        cmd.env("LARP_FSR_PATH", to_wine_path(&pick_runtime("fsr")));
+        cmd.env("LARP_XESS_PATH", to_wine_path(&pick_runtime("xess")));
+        cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&pick_runtime("streamline")));
+    } else {
+        let shader_replace = appdata_bin.join("shader-replace");
+        if shader_replace.exists() {
+            cmd.env("LARP_SHADER_REPLACE", to_wine_path(&shader_replace));
+        }
+        cmd.env("LARP_DLSS_PATH", to_wine_path(&appdata_bin.join("dlss")));
+        cmd.env("LARP_FSR_PATH", to_wine_path(&appdata_bin.join("fsr")));
+        cmd.env("LARP_XESS_PATH", to_wine_path(&appdata_bin.join("xess")));
+        cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&appdata_bin.join("streamline")));
     }
-    cmd.env("LARP_DLSS_PATH", to_wine_path(&bin.join("dlss")));
-    cmd.env("LARP_FSR_PATH", to_wine_path(&bin.join("fsr")));
-    cmd.env("LARP_XESS_PATH", to_wine_path(&bin.join("xess")));
-    cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&bin.join("streamline")));
     let owned = cfg.licenses.owned_ids();
     if !owned.is_empty() {
         cmd.env("LARP_OWNED", owned.join(","));
@@ -1511,7 +1574,9 @@ pub fn launch_game(
             apply_no_window(&mut c);
             c
         };
-        cmd.current_dir(&cfg.install_dir).args(&args);
+        let work_dir = AppConfig::bundled_runner_dir().unwrap_or_else(|| cfg.install_dir.clone());
+        let _ = std::fs::create_dir_all(&work_dir);
+        cmd.current_dir(&work_dir).args(&args);
         apply_env(&mut cmd, &cfg, true);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1668,7 +1733,9 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
         apply_no_window(&mut c);
         c
     };
-    cmd.current_dir(&cfg.install_dir).args(&args);
+    let work_dir = AppConfig::bundled_runner_dir().unwrap_or_else(|| cfg.install_dir.clone());
+    let _ = std::fs::create_dir_all(&work_dir);
+    cmd.current_dir(&work_dir).args(&args);
     apply_env(&mut cmd, &cfg, false);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1751,7 +1818,7 @@ pub fn prepare_shaders(cfg: AppConfig, running: RunningChild, tx: Sender<LogEntr
 /// verifies shader replacements, and reapplies the NVIDIA driver profile on Windows (never touches saves).
 pub fn repair_install(cfg: AppConfig, tx: Sender<LogEntry>) {
     push_log(&tx, LogKind::Setup, "Running Infinite Repair (saves are never touched)...");
-    if repair_nested_bin(&cfg.install_dir) {
+    if AppConfig::bundled_runner_dir().is_none() && repair_nested_bin(&cfg.install_dir) {
         push_log(&tx, LogKind::Setup, "Repaired nested bin/bin/ layout.");
     }
     // Remove leftover temporary download files (`.part`, `.tmp_*`).
@@ -1905,22 +1972,308 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// Removes any leftover `.old` executable left behind by a previous Windows self-update.
+/// Removes any leftover `infinite-launcher.exe.old` (or `<current_exe>.old`) on startup.
+/// If the previous process is still exiting on Windows, retries briefly off the UI thread.
 pub fn cleanup_old_launcher_binary() {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut old = exe.as_os_str().to_os_string();
-        old.push(".old");
-        let old_path = PathBuf::from(old);
-        if old_path.exists() {
-            let _ = std::fs::remove_file(&old_path);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut candidates = Vec::new();
+    let mut old = exe.as_os_str().to_os_string();
+    old.push(".old");
+    candidates.push(PathBuf::from(old));
+    if let Some(dir) = exe.parent() {
+        let canonical_old = dir.join("infinite-launcher.exe.old");
+        if !candidates.contains(&canonical_old) {
+            candidates.push(canonical_old);
+        }
+    }
+    let mut retry_paths = Vec::new();
+    for path in candidates {
+        if path.exists() && std::fs::remove_file(&path).is_err() {
+            retry_paths.push(path);
+        }
+    }
+    if !retry_paths.is_empty() {
+        std::thread::spawn(move || {
+            for _ in 0..15 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                retry_paths.retain(|p| p.exists() && std::fs::remove_file(p).is_err());
+                if retry_paths.is_empty() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    let mut retries = 10u8;
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                retries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
         }
     }
 }
 
-/// Downloads `InfiniteVI-win64-*.zip` once and atomically updates `infinite.exe`,
-/// `shader-replace/`, and `infinite-launcher.exe` together in a single pass.
-/// When running from a bundled folder, updates the runner right beside the launcher;
-/// otherwise updates `<install_dir>/bin/`.
+fn move_file_strict(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(from, to)?;
+            std::fs::remove_file(from)?;
+            Ok(())
+        }
+    }
+}
+
+fn merge_dir_strict(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            merge_dir_strict(&from, &to)?;
+            let _ = std::fs::remove_dir(&from);
+        } else {
+            if to.exists() {
+                remove_file_retry(&to)?;
+            }
+            move_file_strict(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts `zip_path` and performs an atomic in-place Windows swap directly inside `exe_dir`
+/// (`current_exe.parent()`):
+/// 1. Stages `infinite-launcher.exe.new`, `infinite.exe`, `shader-replace/`, and docs in `exe_dir`.
+/// 2. Removes any previous `infinite-launcher.exe.old`, renames running `current_exe` -> `.old`,
+///    and moves the new `infinite-launcher.exe` into place.
+/// 3. Overwrites `infinite.exe` + `shader-replace/` in `exe_dir` (rolling back `current_exe` and
+///    surfacing the exact OS error if ANY file delete/copy/rename fails).
+fn extract_and_swap_in_dir(zip_path: &Path, current_exe: &Path, exe_dir: &Path, asset_name: &str) -> Result<(), String> {
+    let mut new_os = current_exe.as_os_str().to_os_string();
+    new_os.push(".new");
+    let new_launcher_path = PathBuf::from(new_os);
+
+    let mut old_os = current_exe.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_launcher_path = PathBuf::from(old_os);
+
+    let stage_dir = exe_dir.join(".infinite-update-stage");
+    if new_launcher_path.exists() {
+        remove_file_retry(&new_launcher_path)
+            .map_err(|e| format!("Cannot clean stale {}: {e}", new_launcher_path.display()))?;
+    }
+    if stage_dir.exists() {
+        std::fs::remove_dir_all(&stage_dir)
+            .map_err(|e| format!("Cannot clean staging folder {}: {e}", stage_dir.display()))?;
+    }
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("Cannot create staging folder {}: {e}", stage_dir.display()))?;
+
+    let cleanup_stage = |new_launcher: &Path, stage: &Path| {
+        let _ = std::fs::remove_file(new_launcher);
+        let _ = std::fs::remove_dir_all(stage);
+    };
+
+    let file = std::fs::File::open(zip_path).map_err(|e| {
+        cleanup_stage(&new_launcher_path, &stage_dir);
+        format!("Cannot open {}: {e}", zip_path.display())
+    })?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        cleanup_stage(&new_launcher_path, &stage_dir);
+        format!("Cannot read zip {}: {e}", zip_path.display())
+    })?;
+
+    let mut has_nested_bin = false;
+    let mut has_root_runner = false;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i)
+            && let Some(rel) = entry.enclosed_name()
+        {
+            let mut comps = rel.components();
+            if let Some(first) = comps.next() {
+                let s = first.as_os_str().to_string_lossy();
+                if (s.eq_ignore_ascii_case("infinite.exe") || s.eq_ignore_ascii_case("larp.exe")) && comps.next().is_none() {
+                    has_root_runner = true;
+                } else if s.eq_ignore_ascii_case("bin") {
+                    has_nested_bin = true;
+                }
+            }
+        }
+    }
+    let strip_bin = has_nested_bin && !has_root_runner;
+
+    let mut got_launcher = false;
+    let mut got_runner = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| {
+            cleanup_stage(&new_launcher_path, &stage_dir);
+            format!("Zip entry error: {e}")
+        })?;
+        let Some(raw_rel) = entry.enclosed_name() else { continue };
+        let rel = if strip_bin {
+            match raw_rel.strip_prefix("bin").or_else(|_| raw_rel.strip_prefix("BIN")) {
+                Ok(stripped) if stripped.as_os_str().is_empty() => continue,
+                Ok(stripped) => stripped.to_path_buf(),
+                Err(_) => raw_rel,
+            }
+        } else {
+            raw_rel
+        };
+        let fname = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !entry.is_dir() && fname.eq_ignore_ascii_case("infinite-launcher.exe") {
+            let mut out = std::fs::File::create(&new_launcher_path).map_err(|e| {
+                cleanup_stage(&new_launcher_path, &stage_dir);
+                format!("Cannot write {}: {e}", new_launcher_path.display())
+            })?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| {
+                cleanup_stage(&new_launcher_path, &stage_dir);
+                format!("Cannot extract {}: {e}", new_launcher_path.display())
+            })?;
+            out.sync_all().map_err(|e| {
+                cleanup_stage(&new_launcher_path, &stage_dir);
+                format!("Cannot flush {}: {e}", new_launcher_path.display())
+            })?;
+            got_launcher = true;
+            continue;
+        }
+        let target = stage_dir.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| {
+                cleanup_stage(&new_launcher_path, &stage_dir);
+                format!("Cannot create {}: {e}", target.display())
+            })?;
+            continue;
+        }
+        if let Some(p) = target.parent() {
+            std::fs::create_dir_all(p).map_err(|e| {
+                cleanup_stage(&new_launcher_path, &stage_dir);
+                format!("Cannot create {}: {e}", p.display())
+            })?;
+        }
+        let mut out = std::fs::File::create(&target).map_err(|e| {
+            cleanup_stage(&new_launcher_path, &stage_dir);
+            format!("Cannot extract {}: {e}", target.display())
+        })?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| {
+            cleanup_stage(&new_launcher_path, &stage_dir);
+            format!("Cannot write {}: {e}", target.display())
+        })?;
+        out.sync_all().map_err(|e| {
+            cleanup_stage(&new_launcher_path, &stage_dir);
+            format!("Cannot flush {}: {e}", target.display())
+        })?;
+        if fname.eq_ignore_ascii_case("infinite.exe") || fname.eq_ignore_ascii_case("larp.exe") {
+            got_runner = true;
+        }
+    }
+
+    if !got_launcher || !got_runner {
+        cleanup_stage(&new_launcher_path, &stage_dir);
+        return Err(format!(
+            "{asset_name} is missing {} (all-in-one update aborted)",
+            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe" }
+        ));
+    }
+
+    // 1. Remove any previous `.old` launcher binary first.
+    if old_launcher_path.exists() {
+        remove_file_retry(&old_launcher_path).map_err(|e| {
+            cleanup_stage(&new_launcher_path, &stage_dir);
+            format!("Cannot remove previous {}: {e}", old_launcher_path.display())
+        })?;
+    }
+
+    // 2. Rename running `infinite-launcher.exe` -> `infinite-launcher.exe.old`.
+    std::fs::rename(current_exe, &old_launcher_path).map_err(|e| {
+        cleanup_stage(&new_launcher_path, &stage_dir);
+        format!(
+            "Cannot rename running {} to {}: {e}",
+            current_exe.display(),
+            old_launcher_path.display()
+        )
+    })?;
+
+    // 3. Move the new `infinite-launcher.exe` into place.
+    if let Err(e) = std::fs::rename(&new_launcher_path, current_exe) {
+        let _ = std::fs::rename(&old_launcher_path, current_exe);
+        cleanup_stage(&new_launcher_path, &stage_dir);
+        return Err(format!("Cannot move updated launcher into {}: {e}", current_exe.display()));
+    }
+
+    let rollback_launcher = || {
+        let _ = std::fs::remove_file(current_exe);
+        let _ = std::fs::rename(&old_launcher_path, current_exe);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    };
+
+    // 4. Overwrite `shader-replace/` and `infinite.exe` (plus bundled docs) in `exe_dir`.
+    let staged_sr = stage_dir.join("shader-replace");
+    if staged_sr.is_dir() {
+        let dst_sr = exe_dir.join("shader-replace");
+        if dst_sr.exists()
+            && let Err(e) = std::fs::remove_dir_all(&dst_sr)
+        {
+            rollback_launcher();
+            return Err(format!("Cannot replace {}: {e}", dst_sr.display()));
+        }
+        if let Err(e) = std::fs::rename(&staged_sr, &dst_sr).or_else(|_| merge_dir_strict(&staged_sr, &dst_sr)) {
+            rollback_launcher();
+            return Err(format!("Cannot install {}: {e}", dst_sr.display()));
+        }
+        let _ = std::fs::remove_dir_all(&staged_sr);
+    }
+
+    let entries = std::fs::read_dir(&stage_dir).map_err(|e| {
+        rollback_launcher();
+        format!("Cannot read staging folder {}: {e}", stage_dir.display())
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            rollback_launcher();
+            format!("Cannot read staged entry: {e}")
+        })?;
+        let from = entry.path();
+        let to = exe_dir.join(entry.file_name());
+        if from.is_dir() {
+            if let Err(e) = merge_dir_strict(&from, &to) {
+                rollback_launcher();
+                return Err(format!("Cannot update directory {}: {e}", to.display()));
+            }
+        } else {
+            if to.exists()
+                && let Err(e) = remove_file_retry(&to)
+            {
+                rollback_launcher();
+                return Err(format!("Cannot overwrite {} (close the game if running): {e}", to.display()));
+            }
+            if let Err(e) = move_file_strict(&from, &to) {
+                rollback_launcher();
+                return Err(format!("Cannot write {}: {e}", to.display()));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    // Remove any legacy VERSION file next to the launcher so CARGO_PKG_VERSION is the sole version truth.
+    let legacy_ver = exe_dir.join("VERSION");
+    if legacy_ver.is_file() {
+        let _ = std::fs::remove_file(&legacy_ver);
+    }
+    Ok(())
+}
+
+/// Downloads `InfiniteVI-win64-*.zip` once and atomically updates `infinite-launcher.exe`,
+/// `infinite.exe`, and `shader-replace/` directly in `std::env::current_exe().parent()`
+/// (never in `AppData`). Surfaces any exact OS file/rename error rather than swallowing it.
 pub fn update_all_in_one(
     cfg: &AppConfig,
     release: &ReleaseInfo,
@@ -1946,14 +2299,6 @@ pub fn update_all_in_one(
         })
         .ok_or_else(|| format!("Release {} has no InfiniteVI-win64-*.zip asset", release.tag_name))?;
 
-    let mut new_os = current_exe.as_os_str().to_os_string();
-    new_os.push(".new");
-    let new_launcher_path = PathBuf::from(new_os);
-
-    let mut old_os = current_exe.as_os_str().to_os_string();
-    old_os.push(".old");
-    let old_launcher_path = PathBuf::from(old_os);
-
     push_log(
         tx,
         LogKind::Setup,
@@ -1967,87 +2312,17 @@ pub fn update_all_in_one(
     let zip_path = exe_dir.join(".infinite-update.zip");
     stream_download(url, &zip_path, token, octet, asset.sha256(), false, tx)?;
 
-    // Choose target directory for infinite.exe + shader-replace/:
-    // prefer the bundled directory beside infinite-launcher.exe if present.
-    let runner_dir = AppConfig::bundled_runner_dir().unwrap_or_else(|| cfg.install_dir.join("bin"));
-    std::fs::create_dir_all(&runner_dir).map_err(|e| format!("Create runner dir: {e}"))?;
-    backup_bin_for_rollback(&cfg.install_dir);
-
-    let file = std::fs::File::open(&zip_path).map_err(|e| format!("Open update zip: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Read update zip: {e}"))?;
-
-    let mut got_launcher = false;
-    let mut got_runner = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(rel) = entry.enclosed_name() else { continue };
-        let fname = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if fname.eq_ignore_ascii_case("infinite-launcher.exe") {
-            let mut out = std::fs::File::create(&new_launcher_path)
-                .map_err(|e| format!("Write updated launcher: {e}"))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("Extract updated launcher: {e}"))?;
-            got_launcher = true;
-            continue;
-        }
-        // Extract infinite.exe / larp.exe / shader-replace/** / docs into runner_dir.
-        if entry.is_dir() {
-            let target = runner_dir.join(&rel);
-            let _ = std::fs::create_dir_all(&target);
-            continue;
-        }
-        let target = runner_dir.join(&rel);
-        if let Some(p) = target.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        if target.exists() {
-            let _ = std::fs::remove_file(&target);
-        }
-        let mut out = std::fs::File::create(&target)
-            .map_err(|e| format!("Extract {}: {e}", rel.display()))?;
-        std::io::copy(&mut entry, &mut out)
-            .map_err(|e| format!("Write {}: {e}", rel.display()))?;
-        if fname.eq_ignore_ascii_case("infinite.exe") || fname.eq_ignore_ascii_case("larp.exe") {
-            got_runner = true;
-        }
-    }
+    let swap_res = extract_and_swap_in_dir(&zip_path, &current_exe, exe_dir, &asset.name);
     let _ = std::fs::remove_file(&zip_path);
+    swap_res?;
 
-    if !got_launcher || !got_runner {
-        let _ = std::fs::remove_file(&new_launcher_path);
-        return Err(format!(
-            "{} is missing {} (all-in-one update aborted)",
-            asset.name,
-            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe" }
-        ));
-    }
-
-    // Write VERSION beside the updated runner and refresh options.ini.
-    let _ = std::fs::write(runner_dir.join("VERSION"), &release.tag_name);
-    let _ = std::fs::write(cfg.install_dir.join("VERSION"), &release.tag_name);
     write_options(cfg);
-
-    // Swap running launcher executable atomically on Windows.
-    if old_launcher_path.exists() {
-        let _ = std::fs::remove_file(&old_launcher_path);
-    }
-    std::fs::rename(&current_exe, &old_launcher_path).map_err(|e| {
-        let _ = std::fs::remove_file(&new_launcher_path);
-        format!(
-            "Cannot replace launcher in {} (folder may require admin rights): {e}",
-            exe_dir.display()
-        )
-    })?;
-    if let Err(e) = std::fs::rename(&new_launcher_path, &current_exe) {
-        let _ = std::fs::rename(&old_launcher_path, &current_exe);
-        let _ = std::fs::remove_file(&new_launcher_path);
-        return Err(format!("Failed to finalize launcher update: {e}"));
-    }
     push_log(
         tx,
         LogKind::Setup,
         format!(
-            "Updated infinite.exe, shader-replace/, and infinite-launcher.exe to {} — restart to apply.",
+            "Updated infinite.exe, shader-replace/, and infinite-launcher.exe in {} to {} — restart to apply.",
+            exe_dir.display(),
             release.tag_name
         ),
     );
@@ -2683,5 +2958,57 @@ mod tests {
         assert_eq!(cfg.subrender_workers, 0);
         assert!(cfg.record_order);
         assert!(crate::config::NR_SCALES.contains(&"25%"));
+    }
+
+    #[test]
+    fn semver_comparison_strips_leading_v_and_never_false_triggers() {
+        assert_eq!(parse_semver("0.1.4"), Some((0, 1, 4)));
+        assert_eq!(parse_semver("v0.1.4"), Some((0, 1, 4)));
+        assert_eq!(parse_semver("V0.1.4"), Some((0, 1, 4)));
+        assert_eq!(parse_semver(" v0.1.4-rc1 "), Some((0, 1, 4)));
+        assert!(!is_newer("v0.1.4", "0.1.4"));
+        assert!(!is_newer("0.1.4", "v0.1.4"));
+        assert!(!is_newer("V0.1.4", "0.1.4"));
+        assert!(!is_newer("v0.1.3", "0.1.4"));
+        assert!(is_newer("v0.1.4", "0.1.3"));
+        assert!(is_newer("v0.2.0", "0.1.9"));
+        assert!(is_newer("v1.0.0", "0.9.9"));
+    }
+
+    #[test]
+    fn extract_and_swap_in_dir_updates_launcher_runner_and_shaders_in_place() {
+        let tmp = std::env::temp_dir().join(format!("inf-test-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("shader-replace")).unwrap();
+
+        let current_exe = tmp.join("infinite-launcher.exe");
+        let old_exe = tmp.join("infinite-launcher.exe.old");
+        std::fs::write(&current_exe, b"MZ-old-launcher").unwrap();
+        std::fs::write(&old_exe, b"MZ-stale-old").unwrap();
+        std::fs::write(tmp.join("infinite.exe"), b"MZ-old-runner").unwrap();
+        std::fs::write(tmp.join("shader-replace/stale.dxil"), b"old-dxil").unwrap();
+        std::fs::write(tmp.join("VERSION"), b"v0.1.1").unwrap();
+
+        let zip_path = tmp.join(".infinite-update.zip");
+        make_zip(
+            &zip_path,
+            &[
+                ("infinite-launcher.exe", b"MZ-new-launcher-0.1.4"),
+                ("infinite.exe", b"MZ-new-runner-0.1.4"),
+                ("shader-replace/fresh.dxil", b"new-dxil"),
+                ("README.md", b"# InfiniteVI"),
+            ],
+        );
+
+        extract_and_swap_in_dir(&zip_path, &current_exe, &tmp, "InfiniteVI-win64-v0.1.4.zip").unwrap();
+
+        assert_eq!(std::fs::read(&current_exe).unwrap(), b"MZ-new-launcher-0.1.4");
+        assert_eq!(std::fs::read(&old_exe).unwrap(), b"MZ-old-launcher");
+        assert_eq!(std::fs::read(tmp.join("infinite.exe")).unwrap(), b"MZ-new-runner-0.1.4");
+        assert_eq!(std::fs::read(tmp.join("shader-replace/fresh.dxil")).unwrap(), b"new-dxil");
+        assert!(!tmp.join("shader-replace/stale.dxil").exists());
+        assert!(!tmp.join("VERSION").exists());
+        assert!(!tmp.join(".infinite-update-stage").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

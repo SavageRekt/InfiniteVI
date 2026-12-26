@@ -568,15 +568,13 @@ impl AppConfig {
         !exe.as_os_str().is_empty() && exe.exists()
     }
 
-    /// Returns the directory containing a bundled runner (`infinite.exe` or `larp.exe`)
-    /// sitting next to `infinite-launcher.exe` (or in `<exe_dir>/bin/`), if present.
+    /// Returns `std::env::current_exe().parent()` when a bundled runner (`infinite.exe` or `larp.exe`)
+    /// sits directly next to `infinite-launcher.exe`.
     pub fn bundled_runner_dir() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
-        for candidate in [dir.to_path_buf(), dir.join("bin")] {
-            if candidate.join("infinite.exe").is_file() || candidate.join("larp.exe").is_file() {
-                return Some(candidate);
-            }
+        if dir.join("infinite.exe").is_file() || dir.join("larp.exe").is_file() {
+            return Some(dir.to_path_buf());
         }
         None
     }
@@ -599,37 +597,36 @@ impl AppConfig {
 
     pub fn shader_replace_present(&self) -> bool {
         let has_dxil = |dir: PathBuf| {
-            std::fs::read_dir(dir)
-                .ok()
-                .is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|f| f.path().extension().is_some_and(|x| x == "dxil"))))
+            std::fs::read_dir(dir).ok().is_some_and(|mut rd| {
+                rd.any(|e| {
+                    e.ok().is_some_and(|f| {
+                        f.path()
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .is_some_and(|x| x.eq_ignore_ascii_case("dxil"))
+                    })
+                })
+            })
         };
         if let Some(dir) = Self::bundled_runner_dir() {
-            if has_dxil(dir.join("shader-replace")) {
-                return true;
-            }
+            // Bundled build: strictly inspect shader-replace/ next to infinite-launcher.exe, never AppData\Local.
+            return has_dxil(dir.join("shader-replace"));
         }
         has_dxil(self.install_dir.join("bin").join("shader-replace"))
     }
 
     pub fn installed_version(&self) -> Option<String> {
-        if let Some(dir) = Self::bundled_runner_dir() {
-            if let Ok(v) = std::fs::read_to_string(dir.join("VERSION")) {
-                let t = v.trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-            if let Some(parent) = dir.parent()
-                && let Ok(v) = std::fs::read_to_string(parent.join("VERSION"))
-            {
-                let t = v.trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
+        if Self::bundled_runner_dir().is_some() {
+            // Strictly use compiled-in CARGO_PKG_VERSION; never read VERSION files or AppData.
             return Some(format!("v{}", env!("CARGO_PKG_VERSION")));
         }
-        std::fs::read_to_string(self.install_dir.join("VERSION")).ok().map(|s| s.trim().to_string())
+        if cfg!(target_os = "windows") {
+            return self.installed().then(|| format!("v{}", env!("CARGO_PKG_VERSION")));
+        }
+        std::fs::read_to_string(self.install_dir.join("VERSION"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     /// Active shader/pipeline cache directory (custom override if set, else `<install_dir>/cache`).

@@ -512,7 +512,7 @@ impl LauncherApp {
         if let Some(prof) = directives.profile_override {
             config.profile = prof;
         }
-        let repaired_bin = backend::repair_nested_bin(&config.install_dir);
+        let repaired_bin = AppConfig::bundled_runner_dir().is_none() && backend::repair_nested_bin(&config.install_dir);
         let (log_tx, log_rx) = mpsc::channel();
         backend::push_log(&log_tx, LogKind::Info, format!("Ready on {} ({}).", std::env::consts::OS, std::env::consts::ARCH));
         if repaired_bin {
@@ -563,9 +563,13 @@ impl LauncherApp {
                     .as_ref()
                     .is_some_and(|r| backend::is_newer(&r.tag_name, env!("CARGO_PKG_VERSION")));
                 let rel = l_rel.clone();
-                let newer = match (&rel, cfg.installed_version()) {
-                    (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
-                    _ => false,
+                let newer = if AppConfig::bundled_runner_dir().is_some() || cfg!(target_os = "windows") {
+                    l_newer
+                } else {
+                    match (&rel, cfg.installed_version()) {
+                        (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
+                        _ => false,
+                    }
                 };
                 *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) = l_rel.clone();
                 *rels_slot.lock().unwrap_or_else(|e| e.into_inner()) = all_rels;
@@ -872,6 +876,12 @@ impl LauncherApp {
 
     fn update_available(&self) -> Option<String> {
         let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.tag_name.clone();
+        if AppConfig::bundled_runner_dir().is_some() || cfg!(target_os = "windows") {
+            if !self.cached_installed {
+                return None;
+            }
+            return backend::is_newer(&latest, env!("CARGO_PKG_VERSION")).then_some(latest);
+        }
         let have = self.cached_version.as_deref()?;
         backend::is_newer(&latest, have).then_some(latest)
     }
@@ -915,6 +925,7 @@ impl LauncherApp {
         if self.launcher_updating.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.launcher_restart_exe = None;
         self.launcher_update_status = format!("Downloading unified InfiniteVI {}...", rel.tag_name);
         let cfg = self.config.clone();
         let tok = backend::resolve_token(&self.config.github_token);
@@ -1094,10 +1105,18 @@ impl LauncherApp {
         if self.installing.load(Ordering::Acquire) {
             return;
         }
+        if cfg!(target_os = "windows") {
+            self.launcher_restart_exe = None;
+            self.launcher_update_status = match &tag {
+                Some(t) => format!("Downloading unified InfiniteVI {t}..."),
+                None => "Downloading latest unified InfiniteVI...".to_string(),
+            };
+        }
         let cfg = self.config.clone();
         let tx = self.log_tx.clone();
         let busy = self.installing.clone();
-        std::thread::spawn(move || backend::install_release(cfg, tag, tx, busy));
+        let done_tx = cfg!(target_os = "windows").then(|| self.launcher_update_tx.clone());
+        std::thread::spawn(move || backend::install_release(cfg, tag, tx, busy, done_tx));
         self.tab = Tab::Logs;
     }
 
@@ -1188,6 +1207,10 @@ impl LauncherApp {
                         }
                     });
                 });
+                if !self.launcher_update_status.is_empty() && self.launcher_update_status.starts_with("Failed") {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.launcher_update_status).size(12.5).color(pal.danger));
+                }
             });
             ui.add_space(8.0);
         } else if let Some(rel) = self.launcher_update() {
@@ -1203,6 +1226,17 @@ impl LauncherApp {
                         }
                     });
                 });
+                if !self.launcher_update_status.is_empty() {
+                    ui.add_space(4.0);
+                    let is_err = self.launcher_update_status.starts_with("Update failed")
+                        || self.launcher_update_status.starts_with("Failed")
+                        || self.launcher_update_status.starts_with("Cannot");
+                    ui.label(
+                        RichText::new(&self.launcher_update_status)
+                            .size(12.5)
+                            .color(if is_err { pal.danger } else { pal.muted }),
+                    );
+                }
             });
             ui.add_space(8.0);
         }
@@ -1977,7 +2011,9 @@ impl LauncherApp {
                 let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
                 let local_exe = exe_dir.as_ref().map(|d| d.join("infinite.exe"));
                 let local_sr = exe_dir.as_ref().map(|d| d.join("shader-replace"));
-                if let (Some(local_exe), Some(local_sr)) = (local_exe, local_sr)
+                if !cfg!(target_os = "windows")
+                    && AppConfig::bundled_runner_dir().is_none()
+                    && let (Some(local_exe), Some(local_sr)) = (local_exe, local_sr)
                     && local_exe.is_file()
                     && ui.add_enabled_ui(!is_installing, |ui| pill(ui, "Install Local Build", false, pal).on_hover_text("Copy the infinite.exe runner and shader-replace/ next to this launcher directly into bin/.")).inner.clicked()
                 {
@@ -1986,11 +2022,26 @@ impl LauncherApp {
                         Err(e) => backend::push_log(&self.log_tx, LogKind::Error, e),
                     }
                 }
-                if pill(ui, "Open folder", false, pal).on_hover_text("Open the Infinite runtime install folder.").clicked() {
-                    let _ = std::fs::create_dir_all(&self.config.install_dir);
-                    let _ = open::that(&self.config.install_dir);
+                if pill(ui, "Open folder", false, pal).on_hover_text("Open the Infinite runtime folder.").clicked() {
+                    let runtime_dir = AppConfig::bundled_runner_dir().unwrap_or_else(|| self.config.install_dir.clone());
+                    let _ = std::fs::create_dir_all(&runtime_dir);
+                    let _ = open::that(&runtime_dir);
                 }
             });
+            if !self.launcher_update_status.is_empty() {
+                ui.add_space(6.0);
+                let col = if self.launcher_update_status.starts_with("Update failed")
+                    || self.launcher_update_status.starts_with("Failed")
+                    || self.launcher_update_status.starts_with("Cannot")
+                {
+                    pal.danger
+                } else if self.launcher_restart_exe.is_some() {
+                    pal.success
+                } else {
+                    pal.muted
+                };
+                ui.label(RichText::new(&self.launcher_update_status).size(12.5).color(col));
+            }
         });
         ui.add_space(12.0);
 
@@ -2163,9 +2214,10 @@ impl LauncherApp {
             ui.label(RichText::new("Quick Folders").size(16.0).color(pal.text));
             ui.label(RichText::new("Jump straight to any game, runtime, mod, save, or cache folder.").size(12.5).color(pal.muted));
             ui.add_space(8.0);
+            let runtime_dir = AppConfig::bundled_runner_dir().unwrap_or_else(|| self.config.install_dir.clone());
             let folders: [(&str, PathBuf); 6] = [
                 ("Game", self.config.game_dir.clone()),
-                ("Install", self.config.install_dir.clone()),
+                ("Runtime", runtime_dir),
                 ("Mods", mods::mods_dir(&self.config.install_dir)),
                 ("Saves / Data", self.config.install_dir.join("data")),
                 ("Shader Cache", self.config.install_dir.join("cache")),
@@ -4083,11 +4135,14 @@ impl eframe::App for LauncherApp {
         while let Ok(res) = self.launcher_update_rx.try_recv() {
             match res {
                 Ok((tag, exe)) => {
-                    self.launcher_update_status = format!("Launcher {tag} installed — click Restart now to apply.");
+                    self.launcher_update_status = format!("InfiniteVI {tag} installed — click Restart now to apply.");
                     self.launcher_restart_exe = Some(exe);
+                    self.refresh_disk_state();
                 }
                 Err(e) => {
+                    self.launcher_restart_exe = None;
                     self.launcher_update_status = format!("Update failed: {e}");
+                    backend::push_log(&self.log_tx, LogKind::Error, format!("Update failed: {e}"));
                 }
             }
         }
