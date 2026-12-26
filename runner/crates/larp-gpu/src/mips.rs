@@ -2643,8 +2643,19 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+/// Scales by VRAM tier so high-VRAM cards (e.g. 24 GiB) retain distant mips
+/// instead of hitting a flat 1 GiB cap while 8-10 GiB cards stay conservative.
+/// Real VRAM pressure still trims this cache immediately via `asked`.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 1024 << 20))
+    cap.unwrap_or_else(|| {
+        if target >= (16 << 30) {
+            (target / 8).clamp(128 << 20, 4096 << 20)
+        } else if target >= (10 << 30) {
+            (target / 12).clamp(128 << 20, 2048 << 20)
+        } else {
+            (target / 24).clamp(128 << 20, 1024 << 20)
+        }
+    })
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -4377,7 +4388,9 @@ mod kept_limit_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(12 << 30, None), 1024 << 20);
+        assert_eq!(kept_limit(24 << 30, None), 3072 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 4096 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }

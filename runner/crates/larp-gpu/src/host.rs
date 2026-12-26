@@ -11386,8 +11386,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if sweepfree::enabled() {
-            sweepfree::sweep();
+            let calls = SWEEP_CALLS.fetch_add(1, Ordering::Relaxed);
+            let now = now_ms();
+            let last = SWEPT.load(Ordering::Relaxed);
+            if calls & 15 == 0 || now.saturating_sub(last) >= 50 {
+                sweepfree::sweep();
+                SWEPT.store(now, Ordering::Relaxed);
+            }
         } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -15419,7 +15426,14 @@ fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *COUNT.get_or_init(|| {
+            std::env::var("LARP_SWAP_BUFFERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map(|n| n.clamp(2, 8))
+                .unwrap_or(BUFFERS)
+        })
     }
 }
 

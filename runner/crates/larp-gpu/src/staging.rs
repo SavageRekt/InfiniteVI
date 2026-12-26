@@ -34,7 +34,20 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
-const IDLE_MS: u64 = 5_000;
+/// Default idle lifetime before spare upload arenas are trimmed (ms).
+/// Configurable via `LARP_UPLOAD_IDLE_MS`.
+const DEFAULT_IDLE_MS: u64 = 30_000;
+
+fn idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_UPLOAD_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.clamp(1_000, 300_000))
+            .unwrap_or(DEFAULT_IDLE_MS)
+    })
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -84,7 +97,7 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms()
     }
 }
 

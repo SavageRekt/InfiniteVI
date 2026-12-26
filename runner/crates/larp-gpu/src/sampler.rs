@@ -26,14 +26,14 @@ struct Fields {
     border: [f32; 4],
 }
 
-fn anisotropy_floor() -> u32 {
+pub(crate) fn anisotropy_floor() -> u32 {
     static FLOOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *FLOOR.get_or_init(|| {
         std::env::var("LARP_ANISOTROPY")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map(|n| n.clamp(1, 16))
-            .unwrap_or(1)
+            .unwrap_or(16)
     })
 }
 

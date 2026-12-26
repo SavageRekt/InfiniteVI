@@ -925,6 +925,29 @@ fn notify_done() {
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
+fn wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LARP_PSO_WAIT_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| Duration::from_millis(ms.clamp(1, 5000)))
+            .unwrap_or(WAIT_BUDGET)
+    })
+}
+
+/// `LARP_PSO_MAKE_ON_CALLER=1` allows the waiting recording/render thread to
+/// compile claimed PSOs synchronously. Off by default so compilation stays on
+/// the background worker pool instead of spiking the render thread.
+fn make_on_caller() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PSO_MAKE_ON_CALLER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -1046,9 +1069,13 @@ fn quad_variant_waits() -> bool {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        let env_off = std::env::var("LARP_WAIT_ALL_PIPELINES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let on = !env_off && HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
+            env_off,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );
@@ -1148,7 +1175,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let made_here_flag = claim(p);
+    let made_here_flag = (make_on_caller() || WORKERS.load(Ordering::Relaxed) == 0) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -2313,7 +2340,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
+        let left = wait_budget().saturating_sub(spent.1);
         spent.1 += left;
         left
     };
@@ -2323,7 +2350,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
-    if !p.computes() && claim(p) {
+    if (make_on_caller() || WORKERS.load(Ordering::Relaxed) == 0) && !p.computes() && claim(p) {
         make_here(p);
     } else {
         until_made(p, left);

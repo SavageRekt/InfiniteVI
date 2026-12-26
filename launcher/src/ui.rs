@@ -117,6 +117,7 @@ pub struct LauncherApp {
     pub minimized_for_game: bool,
     pub cached_shaders_ok: bool,
     pub launcher_latest: Arc<Mutex<Option<ReleaseInfo>>>,
+    pub launcher_check_error: Arc<Mutex<Option<String>>>,
     pub launcher_updating: Arc<AtomicBool>,
     pub launcher_checking: Arc<AtomicBool>,
     pub launcher_update_tx: Sender<Result<(String, PathBuf), String>>,
@@ -521,6 +522,7 @@ impl LauncherApp {
         let latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
         let releases: Arc<Mutex<Vec<ReleaseInfo>>> = Arc::new(Mutex::new(Vec::new()));
         let launcher_latest: Arc<Mutex<Option<ReleaseInfo>>> = Arc::new(Mutex::new(None));
+        let launcher_check_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let launcher_updating = Arc::new(AtomicBool::new(false));
         let launcher_checking = Arc::new(AtomicBool::new(false));
         let (launcher_update_tx, launcher_update_rx) = mpsc::channel();
@@ -541,41 +543,45 @@ impl LauncherApp {
                 egui_ctx.clone(),
             );
             let launcher_slot = launcher_latest.clone();
+            let launcher_err_slot = launcher_check_error.clone();
             let l_updating = launcher_updating.clone();
             let l_tx = launcher_update_tx.clone();
             std::thread::spawn(move || {
                 let tok = backend::resolve_token(&cfg.github_token);
-                let l_rel = backend::latest_release(crate::config::LAUNCHER_REPO, tok.as_deref());
+                let all_rels = match backend::fetch_releases(crate::config::LAUNCHER_REPO, tok.as_deref()) {
+                    Ok(r) => {
+                        *launcher_err_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        r
+                    }
+                    Err(e) => {
+                        *launcher_err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                        Vec::new()
+                    }
+                };
+                let l_rel = all_rels.first().cloned();
                 let l_newer = l_rel
                     .as_ref()
                     .is_some_and(|r| backend::is_newer(&r.tag_name, env!("CARGO_PKG_VERSION")));
+                let rel = l_rel.clone();
+                let newer = match (&rel, cfg.installed_version()) {
+                    (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
+                    _ => false,
+                };
                 *launcher_slot.lock().unwrap_or_else(|e| e.into_inner()) = l_rel.clone();
+                *rels_slot.lock().unwrap_or_else(|e| e.into_inner()) = all_rels;
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
                 ctx.request_repaint();
-                if l_newer && cfg.auto_update_launcher {
+                if (l_newer && cfg.auto_update_launcher) || (newer && cfg.auto_update) {
                     if let Some(rel) = l_rel {
                         if !l_updating.swap(true, Ordering::AcqRel) {
                             let tag = rel.tag_name.clone();
-                            let res = backend::update_launcher(&rel, tok.as_deref(), &tx)
+                            let res = backend::update_all_in_one(&cfg, &rel, tok.as_deref(), &tx)
                                 .map(|exe| (tag, exe));
                             let _ = l_tx.send(res);
                             l_updating.store(false, Ordering::Release);
                             ctx.request_repaint();
                         }
                     }
-                }
-                let all_rels = backend::fetch_releases(&cfg.release_repo, tok.as_deref()).unwrap_or_default();
-                let rel = all_rels.first().cloned();
-                let newer = match (&rel, cfg.installed_version()) {
-                    (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
-                    _ => false,
-                };
-                *rels_slot.lock().unwrap_or_else(|e| e.into_inner()) = all_rels;
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
-                ctx.request_repaint();
-                if newer && cfg.auto_update {
-                    backend::push_log(&tx, LogKind::Setup, "Auto update: installing newest release.");
-                    backend::install_latest(cfg, tx, busy);
-                    ctx.request_repaint();
                 }
                 for (i, kind) in backend::UpscalerKind::ALL.iter().enumerate() {
                     if kind.tracks_latest_release()
@@ -668,6 +674,7 @@ impl LauncherApp {
             minimized_for_game: false,
             cached_shaders_ok,
             launcher_latest,
+            launcher_check_error,
             launcher_updating,
             launcher_checking,
             launcher_update_tx,
@@ -878,14 +885,27 @@ impl LauncherApp {
         if self.launcher_checking.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.launcher_update_status = "Checking for launcher updates...".to_string();
+        self.launcher_update_status = "Checking for InfiniteVI updates...".to_string();
         let tok = backend::resolve_token(&self.config.github_token);
         let slot = self.launcher_latest.clone();
+        let rels_slot = self.releases.clone();
+        let latest_slot = self.latest.clone();
+        let err_slot = self.launcher_check_error.clone();
         let busy = self.launcher_checking.clone();
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
-            let rel = backend::latest_release(crate::config::LAUNCHER_REPO, tok.as_deref());
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = rel;
+            match backend::fetch_releases(crate::config::LAUNCHER_REPO, tok.as_deref()) {
+                Ok(all) => {
+                    let first = all.first().cloned();
+                    *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = first.clone();
+                    *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = first;
+                    *rels_slot.lock().unwrap_or_else(|e| e.into_inner()) = all;
+                }
+                Err(e) => {
+                    *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                }
+            }
             busy.store(false, Ordering::Release);
             ctx.request_repaint();
         });
@@ -895,7 +915,8 @@ impl LauncherApp {
         if self.launcher_updating.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.launcher_update_status = format!("Downloading launcher {}...", rel.tag_name);
+        self.launcher_update_status = format!("Downloading unified InfiniteVI {}...", rel.tag_name);
+        let cfg = self.config.clone();
         let tok = backend::resolve_token(&self.config.github_token);
         let log_tx = self.log_tx.clone();
         let done_tx = self.launcher_update_tx.clone();
@@ -903,7 +924,7 @@ impl LauncherApp {
         let ctx = self.egui_ctx.clone();
         std::thread::spawn(move || {
             let tag = rel.tag_name.clone();
-            let res = backend::update_launcher(&rel, tok.as_deref(), &log_tx).map(|exe| (tag, exe));
+            let res = backend::update_all_in_one(&cfg, &rel, tok.as_deref(), &log_tx).map(|exe| (tag, exe));
             let _ = done_tx.send(res);
             busy.store(false, Ordering::Release);
             ctx.request_repaint();
@@ -3498,32 +3519,44 @@ impl LauncherApp {
             let animated = self.config.theme.animations;
             card().fill(pal.card).stroke(Stroke::new(1.0_f32, with_alpha(pal.outline, 130))).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Launcher Updates").size(16.0).color(pal.text));
+                ui.label(RichText::new("InfiniteVI Package & Updates").size(16.0).color(pal.text));
                 ui.add_space(4.0);
                 let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
                 let latest_rel = self.launcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let check_err = self.launcher_check_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let update_rel = self.launcher_update();
                 let checking = self.launcher_checking.load(Ordering::Acquire);
                 let updating = self.launcher_updating.load(Ordering::Acquire);
+                let (runner_src, runner_path) = self.config.runner_source();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Current: {current_ver}")).size(13.5).color(pal.text));
+                    ui.label(RichText::new(format!("Launcher: {current_ver}")).size(13.5).color(pal.text));
                     ui.label(RichText::new("  \u{b7}  ").color(pal.muted));
-                    match (&update_rel, &latest_rel) {
-                        (Some(rel), _) => {
+                    match (&update_rel, &latest_rel, &check_err) {
+                        (Some(rel), _, _) => {
                             ui.label(RichText::new(format!("Update available: {}", rel.tag_name)).size(13.5).color(pal.warning));
                         }
-                        (None, Some(rel)) => {
+                        (None, Some(rel), _) => {
                             ui.label(RichText::new(format!("Up to date ({})", rel.tag_name)).size(13.5).color(pal.success));
                         }
-                        (None, None) => {
+                        (None, None, Some(err)) => {
+                            ui.label(RichText::new(err).size(13.0).color(pal.warning));
+                        }
+                        (None, None, None) => {
                             ui.label(RichText::new(if checking { "Checking..." } else { "Latest: unknown" }).size(13.5).color(pal.muted));
                         }
                     }
                 });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("Runner ({runner_src}): {}", runner_path.display()))
+                        .size(11.5)
+                        .monospace()
+                        .color(pal.muted),
+                );
                 ui.add_space(4.0);
                 changed |= ui
-                    .checkbox(&mut self.config.auto_update_launcher, "Auto update launcher when opened")
-                    .on_hover_text("Automatically download and stage new launcher versions on startup.")
+                    .checkbox(&mut self.config.auto_update_launcher, "Auto update InfiniteVI (runner + launcher) when opened")
+                    .on_hover_text("Automatically downloads InfiniteVI-win64-*.zip and updates infinite.exe, shader-replace/, and infinite-launcher.exe together.")
                     .changed();
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -3840,7 +3873,7 @@ impl LauncherApp {
                     });
                     ui.end_row();
                     ui.label("Release source");
-                    changed |= ui.text_edit_singleline(&mut self.config.release_repo).changed();
+                    ui.label(RichText::new(crate::config::LAUNCHER_REPO).monospace().color(pal.muted));
                     ui.end_row();
                     ui.label("GitHub token");
                     changed |= ui.add(egui::TextEdit::singleline(&mut self.config.github_token).password(true).hint_text("optional (for private repos)")).changed();

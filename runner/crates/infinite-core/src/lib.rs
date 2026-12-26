@@ -200,7 +200,7 @@ impl Default for InfiniteConfig {
             enable_async_pso_prewarm: true,
             enable_vkd3d_fast_path: true,
             placed_live_frames: DEFAULT_PLACED_LIVE_FRAMES,
-            dlss_reactive: false,
+            dlss_reactive: true,
             ipc_dir: None,
         }
     }

@@ -66,7 +66,7 @@ const TITLE: [Words; 27] = [
 /// when a release must pass over earlier blobs with static samplers on native
 /// Windows NVIDIA without touching serialized root signatures or the driver's
 /// own shader cache.
-const GENERATION: u32 = 1;
+const GENERATION: u32 = 2;
 
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.

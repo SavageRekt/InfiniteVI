@@ -568,8 +568,29 @@ impl AppConfig {
         !exe.as_os_str().is_empty() && exe.exists()
     }
 
+    /// Returns the directory containing a bundled runner (`infinite.exe` or `larp.exe`)
+    /// sitting next to `infinite-launcher.exe` (or in `<exe_dir>/bin/`), if present.
+    pub fn bundled_runner_dir() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        for candidate in [dir.to_path_buf(), dir.join("bin")] {
+            if candidate.join("infinite.exe").is_file() || candidate.join("larp.exe").is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub fn runner_source(&self) -> (&'static str, PathBuf) {
+        if let Some(dir) = Self::bundled_runner_dir() {
+            ("bundled", crate::ipc::resolve_runner_exe(&dir))
+        } else {
+            ("cached", crate::ipc::resolve_runner_exe(&self.install_dir.join("bin")))
+        }
+    }
+
     pub fn larp_exe(&self) -> PathBuf {
-        crate::ipc::resolve_runner_exe(&self.install_dir.join("bin"))
+        self.runner_source().1
     }
 
     pub fn installed(&self) -> bool {
@@ -577,13 +598,37 @@ impl AppConfig {
     }
 
     pub fn shader_replace_present(&self) -> bool {
-        let dir = self.install_dir.join("bin").join("shader-replace");
-        std::fs::read_dir(dir)
-            .ok()
-            .is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|f| f.path().extension().is_some_and(|x| x == "dxil"))))
+        let has_dxil = |dir: PathBuf| {
+            std::fs::read_dir(dir)
+                .ok()
+                .is_some_and(|mut rd| rd.any(|e| e.ok().is_some_and(|f| f.path().extension().is_some_and(|x| x == "dxil"))))
+        };
+        if let Some(dir) = Self::bundled_runner_dir() {
+            if has_dxil(dir.join("shader-replace")) {
+                return true;
+            }
+        }
+        has_dxil(self.install_dir.join("bin").join("shader-replace"))
     }
 
     pub fn installed_version(&self) -> Option<String> {
+        if let Some(dir) = Self::bundled_runner_dir() {
+            if let Ok(v) = std::fs::read_to_string(dir.join("VERSION")) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+            if let Some(parent) = dir.parent()
+                && let Ok(v) = std::fs::read_to_string(parent.join("VERSION"))
+            {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+            return Some(format!("v{}", env!("CARGO_PKG_VERSION")));
+        }
         std::fs::read_to_string(self.install_dir.join("VERSION")).ok().map(|s| s.trim().to_string())
     }
 

@@ -1377,8 +1377,29 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
+    /// never signals). Uses a Win32 event instead of a 200 us polling sleep
+    /// to avoid Windows timer-overshoot jitter.
     fn wait(&self) {
+        // SAFETY: plain read on our live fence.
+        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
+            return;
+        }
+        // SAFETY: creates an auto-reset event handle; closed before returning.
+        if let Ok(event) = unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, false, false, None)
+        } {
+            let set = unsafe { self.fence.SetEventOnCompletion(self.sent, event) };
+            if set.is_ok() {
+                unsafe {
+                    let _ = windows::Win32::System::Threading::WaitForSingleObject(event, 2_000);
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                }
+                return;
+            }
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+        }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {

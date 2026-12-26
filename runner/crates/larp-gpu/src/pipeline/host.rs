@@ -1464,20 +1464,39 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: crate::mip_bias::adjust_static_bias(
+            let aniso_floor = crate::sampler::anisotropy_floor();
+            let adjusted: Vec<larp_shader::emit::StaticSampler> = t
+                .static_samplers
+                .iter()
+                .map(|s| larp_shader::emit::StaticSampler {
+                    filter: s.filter,
+                    address: s.address,
+                    mip_lod_bias: crate::mip_bias::adjust_static_bias(
                         s.filter,
                         s.comparison,
                         s.min_lod,
                         s.max_lod,
                         s.mip_lod_bias,
                     ),
+                    max_anisotropy: if s.filter & 0x40 != 0 {
+                        s.max_anisotropy.max(aniso_floor).clamp(1, 16)
+                    } else {
+                        s.max_anisotropy
+                    },
+                    comparison: s.comparison,
+                    border: s.border,
+                    min_lod: s.min_lod,
+                    max_lod: s.max_lod,
+                })
+                .collect();
+            places.extend(super::samplers::places(&host.device, &adjusted));
+            for (n, s) in adjusted.iter().enumerate() {
+                samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER(s.filter as i32),
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                    MipLODBias: s.mip_lod_bias,
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),

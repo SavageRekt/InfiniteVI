@@ -650,7 +650,7 @@ pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo
         .map_err(|e| {
             let msg = format!("{e}");
             if token.is_none() && (msg.contains("404") || msg.contains("401") || msg.contains("403")) {
-                format!("Release lookup failed ({msg}): private repo requires a GitHub token in Settings or GH_TOKEN.")
+                "Auto-update unavailable (private repo — add GitHub token or download manually)".to_string()
             } else {
                 format!("Release lookup failed: {msg}")
             }
@@ -767,11 +767,12 @@ pub fn default_bindings() -> &'static str {
     include_str!("../assets/bindings.ini")
 }
 
-/// Port-Gellhorn goodie: snapshots `bin/larp.exe` and `bin/shader-replace` into `bin.previous/`
+/// Port-Gellhorn goodie: snapshots `infinite.exe`/`larp.exe` and `shader-replace` into `bin.previous/`
 /// before installing/upgrading so the user can roll back in 1 click.
 fn backup_bin_for_rollback(install_dir: &Path) {
     let bin = install_dir.join("bin");
-    if !bin.join("larp.exe").exists() {
+    let exe = crate::ipc::resolve_runner_exe(&bin);
+    if !exe.exists() {
         return;
     }
     let prev = install_dir.join("bin.previous");
@@ -779,7 +780,8 @@ fn backup_bin_for_rollback(install_dir: &Path) {
     if std::fs::create_dir_all(&prev).is_err() {
         return;
     }
-    let _ = std::fs::copy(bin.join("larp.exe"), prev.join("larp.exe"));
+    let fname = exe.file_name().unwrap_or_else(|| std::ffi::OsStr::new("infinite.exe"));
+    let _ = std::fs::copy(&exe, prev.join(fname));
     if let Ok(ver) = std::fs::read(install_dir.join("VERSION")) {
         let _ = std::fs::write(prev.join("VERSION"), ver);
     }
@@ -805,7 +807,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 pub fn has_rollback(cfg: &AppConfig) -> Option<String> {
     let prev = cfg.install_dir.join("bin.previous");
-    if prev.join("larp.exe").exists() {
+    if crate::ipc::resolve_runner_exe(&prev).exists() {
         Some(
             std::fs::read_to_string(prev.join("VERSION"))
                 .ok()
@@ -820,12 +822,14 @@ pub fn has_rollback(cfg: &AppConfig) -> Option<String> {
 
 pub fn rollback_engine(cfg: &AppConfig, tx: &Sender<LogEntry>) -> Result<String, String> {
     let prev = cfg.install_dir.join("bin.previous");
-    if !prev.join("larp.exe").exists() {
+    let prev_exe = crate::ipc::resolve_runner_exe(&prev);
+    if !prev_exe.exists() {
         return Err("No previous engine snapshot available.".to_string());
     }
     let bin = cfg.install_dir.join("bin");
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-    std::fs::copy(prev.join("larp.exe"), bin.join("larp.exe")).map_err(|e| format!("Restore larp.exe: {e}"))?;
+    let fname = prev_exe.file_name().unwrap_or_else(|| std::ffi::OsStr::new("infinite.exe"));
+    std::fs::copy(&prev_exe, bin.join(fname)).map_err(|e| format!("Restore runner: {e}"))?;
     let prev_sr = prev.join("shader-replace");
     if prev_sr.is_dir() {
         let dst_sr = bin.join("shader-replace");
@@ -894,14 +898,10 @@ pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>
         None => push_log(&tx, LogKind::Setup, "Looking up the latest release..."),
     }
     let token = resolve_token(&cfg.github_token);
-    let releases = match fetch_releases(&cfg.release_repo, token.as_deref()) {
+    let releases = match fetch_releases(crate::config::LAUNCHER_REPO, token.as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            if e.contains("404") && token.is_none() {
-                push_log(&tx, LogKind::Error, format!("{e} (if the repo is private, add a GitHub token in Settings or use Install from .zip)"));
-            } else {
-                push_log(&tx, LogKind::Error, e);
-            }
+            push_log(&tx, LogKind::Error, e);
             return;
         }
     };
@@ -922,6 +922,13 @@ pub fn install_release(cfg: AppConfig, tag: Option<String>, tx: Sender<LogEntry>
     let Some((rel, asset)) = found else {
         return push_log(&tx, LogKind::Error, "No release with an InfiniteVI-win64-*.zip package was found.");
     };
+    if cfg!(target_os = "windows") {
+        match update_all_in_one(&cfg, rel, token.as_deref(), &tx) {
+            Ok(_) => push_log(&tx, LogKind::Info, format!("Updated InfiniteVI (runner + shaders + launcher) to {}.", rel.tag_name)),
+            Err(e) => push_log(&tx, LogKind::Error, e),
+        }
+        return;
+    }
     let zip_path = cfg.install_dir.join(&asset.name);
     let (dl_url, octet) = if token.is_some() && !asset.url.is_empty() {
         (asset.url.as_str(), true)
@@ -1764,11 +1771,11 @@ pub fn repair_install(cfg: AppConfig, tx: Sender<LogEntry>) {
         push_log(&tx, LogKind::Setup, format!("Cleaned {cleaned} stale temporary file(s)."));
     }
     if !cfg.larp_exe().exists() {
-        push_log(&tx, LogKind::Error, "Runtime missing: bin/larp.exe not found. Reinstall from Setup.");
+        push_log(&tx, LogKind::Error, "Runtime missing: infinite.exe not found. Reinstall from Setup.");
     } else if !cfg.shader_replace_present() {
-        push_log(&tx, LogKind::Error, "Missing compiled shaders in bin/shader-replace/. Reinstall runtime from Setup.");
+        push_log(&tx, LogKind::Error, "Missing compiled shaders in shader-replace/. Reinstall runtime from Setup.");
     } else {
-        push_log(&tx, LogKind::Info, "Verified bin/larp.exe and compiled shader-replace/ directory.");
+        push_log(&tx, LogKind::Info, format!("Verified {} and compiled shader-replace/ directory.", cfg.larp_exe().display()));
     }
     write_options(&cfg);
     if cfg!(target_os = "windows") && cfg.larp_exe().exists() {
@@ -1908,6 +1915,143 @@ pub fn cleanup_old_launcher_binary() {
             let _ = std::fs::remove_file(&old_path);
         }
     }
+}
+
+/// Downloads `InfiniteVI-win64-*.zip` once and atomically updates `infinite.exe`,
+/// `shader-replace/`, and `infinite-launcher.exe` together in a single pass.
+/// When running from a bundled folder, updates the runner right beside the launcher;
+/// otherwise updates `<install_dir>/bin/`.
+pub fn update_all_in_one(
+    cfg: &AppConfig,
+    release: &ReleaseInfo,
+    token: Option<&str>,
+    tx: &Sender<LogEntry>,
+) -> Result<PathBuf, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Cannot locate current launcher binary: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Launcher binary has no parent directory".to_string())?;
+
+    if !cfg!(target_os = "windows") {
+        return update_launcher(release, token, tx);
+    }
+
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.starts_with("infinitevi-win64-") && n.ends_with(".zip")
+        })
+        .ok_or_else(|| format!("Release {} has no InfiniteVI-win64-*.zip asset", release.tag_name))?;
+
+    let mut new_os = current_exe.as_os_str().to_os_string();
+    new_os.push(".new");
+    let new_launcher_path = PathBuf::from(new_os);
+
+    let mut old_os = current_exe.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_launcher_path = PathBuf::from(old_os);
+
+    push_log(
+        tx,
+        LogKind::Setup,
+        format!("Downloading unified InfiniteVI {} ({})...", release.tag_name, asset.name),
+    );
+    let (url, octet) = if token.is_some() && !asset.url.is_empty() {
+        (asset.url.as_str(), true)
+    } else {
+        (asset.browser_download_url.as_str(), false)
+    };
+    let zip_path = exe_dir.join(".infinite-update.zip");
+    stream_download(url, &zip_path, token, octet, asset.sha256(), false, tx)?;
+
+    // Choose target directory for infinite.exe + shader-replace/:
+    // prefer the bundled directory beside infinite-launcher.exe if present.
+    let runner_dir = AppConfig::bundled_runner_dir().unwrap_or_else(|| cfg.install_dir.join("bin"));
+    std::fs::create_dir_all(&runner_dir).map_err(|e| format!("Create runner dir: {e}"))?;
+    backup_bin_for_rollback(&cfg.install_dir);
+
+    let file = std::fs::File::open(&zip_path).map_err(|e| format!("Open update zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Read update zip: {e}"))?;
+
+    let mut got_launcher = false;
+    let mut got_runner = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else { continue };
+        let fname = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname.eq_ignore_ascii_case("infinite-launcher.exe") {
+            let mut out = std::fs::File::create(&new_launcher_path)
+                .map_err(|e| format!("Write updated launcher: {e}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("Extract updated launcher: {e}"))?;
+            got_launcher = true;
+            continue;
+        }
+        // Extract infinite.exe / larp.exe / shader-replace/** / docs into runner_dir.
+        if entry.is_dir() {
+            let target = runner_dir.join(&rel);
+            let _ = std::fs::create_dir_all(&target);
+            continue;
+        }
+        let target = runner_dir.join(&rel);
+        if let Some(p) = target.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        let mut out = std::fs::File::create(&target)
+            .map_err(|e| format!("Extract {}: {e}", rel.display()))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("Write {}: {e}", rel.display()))?;
+        if fname.eq_ignore_ascii_case("infinite.exe") || fname.eq_ignore_ascii_case("larp.exe") {
+            got_runner = true;
+        }
+    }
+    let _ = std::fs::remove_file(&zip_path);
+
+    if !got_launcher || !got_runner {
+        let _ = std::fs::remove_file(&new_launcher_path);
+        return Err(format!(
+            "{} is missing {} (all-in-one update aborted)",
+            asset.name,
+            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe" }
+        ));
+    }
+
+    // Write VERSION beside the updated runner and refresh options.ini.
+    let _ = std::fs::write(runner_dir.join("VERSION"), &release.tag_name);
+    let _ = std::fs::write(cfg.install_dir.join("VERSION"), &release.tag_name);
+    write_options(cfg);
+
+    // Swap running launcher executable atomically on Windows.
+    if old_launcher_path.exists() {
+        let _ = std::fs::remove_file(&old_launcher_path);
+    }
+    std::fs::rename(&current_exe, &old_launcher_path).map_err(|e| {
+        let _ = std::fs::remove_file(&new_launcher_path);
+        format!(
+            "Cannot replace launcher in {} (folder may require admin rights): {e}",
+            exe_dir.display()
+        )
+    })?;
+    if let Err(e) = std::fs::rename(&new_launcher_path, &current_exe) {
+        let _ = std::fs::rename(&old_launcher_path, &current_exe);
+        let _ = std::fs::remove_file(&new_launcher_path);
+        return Err(format!("Failed to finalize launcher update: {e}"));
+    }
+    push_log(
+        tx,
+        LogKind::Setup,
+        format!(
+            "Updated infinite.exe, shader-replace/, and infinite-launcher.exe to {} — restart to apply.",
+            release.tag_name
+        ),
+    );
+    Ok(current_exe)
 }
 
 /// Downloads and installs a newer launcher release in-place on Windows or Linux.
