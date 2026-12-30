@@ -1299,14 +1299,34 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
         if sr.is_dir() {
             cmd.env("LARP_SHADER_REPLACE", to_wine_path(&sr));
         }
-        let pick_runtime = |sub: &str| -> PathBuf {
-            let local = bundled_dir.join(sub);
-            if local.is_dir() { local } else { appdata_bin.join(sub) }
+        // Prefer a local runtime folder beside infinite-launcher.exe only when
+        // it actually contains the required DLLs; otherwise fall back to
+        // AppData/install_dir `bin/<sub>` so fresh zip extracts (no proprietary
+        // DLLs) never shadow previously downloaded runtimes with an empty dir.
+        let pick_runtime = |sub: &str, markers: &[&str]| -> PathBuf {
+            let candidates = [
+                bundled_dir.join("bin").join(sub),
+                bundled_dir.join(sub),
+                appdata_bin.join(sub),
+            ];
+            if let Some(dir) = candidates
+                .iter()
+                .find(|d| d.is_dir() && markers.iter().all(|f| d.join(f).is_file()))
+            {
+                return dir.clone();
+            }
+            if let Some(dir) = candidates
+                .iter()
+                .find(|d| d.is_dir() && markers.iter().any(|f| d.join(f).is_file()))
+            {
+                return dir.clone();
+            }
+            appdata_bin.join(sub)
         };
-        cmd.env("LARP_DLSS_PATH", to_wine_path(&pick_runtime("dlss")));
-        cmd.env("LARP_FSR_PATH", to_wine_path(&pick_runtime("fsr")));
-        cmd.env("LARP_XESS_PATH", to_wine_path(&pick_runtime("xess")));
-        cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&pick_runtime("streamline")));
+        cmd.env("LARP_DLSS_PATH", to_wine_path(&pick_runtime("dlss", &["nvngx_dlss.dll"])));
+        cmd.env("LARP_FSR_PATH", to_wine_path(&pick_runtime("fsr", &["amd_fidelityfx_loader_dx12.dll"])));
+        cmd.env("LARP_XESS_PATH", to_wine_path(&pick_runtime("xess", &["libxess.dll"])));
+        cmd.env("LARP_STREAMLINE_DIR", to_wine_path(&pick_runtime("streamline", &["sl.dlss_g.dll", "nvngx_dlssg.dll"])));
         let sdl_dir = if bundled_dir.join("SDL3.dll").is_file() {
             Some(bundled_dir)
         } else if appdata_bin.join("SDL3.dll").is_file() {

@@ -1,6 +1,6 @@
 [package]
 name = "infinite-launcher"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "Infinite: the one-stop launcher for the InfiniteVI D3D12 layer on Linux and Windows"
 license = "GPL-3.0-or-later"
