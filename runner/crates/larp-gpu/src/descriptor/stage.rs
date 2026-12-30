@@ -926,9 +926,24 @@ impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let mut rest = chunks.remainder();
+        if rest.len() >= 4 {
+            self.write_u32(u32::from_ne_bytes(rest[..4].try_into().unwrap()));
+            rest = &rest[4..];
+        }
+        if rest.len() >= 2 {
+            let v = u16::from_ne_bytes(rest[..2].try_into().unwrap());
+            self.write_u64(u64::from(v));
+            rest = &rest[2..];
+        }
+        if let Some(&b) = rest.first() {
+            self.write_u8(b);
         }
     }
     fn write_u64(&mut self, x: u64) {

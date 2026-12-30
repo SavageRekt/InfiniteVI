@@ -712,6 +712,30 @@ impl Palette {
         }
     }
 
+    /// Serializes this Monet / Expressive palette into `LARP_OVERLAY_THEME` token
+    /// format so the in-game F9/F10 overlays match the launcher seamlessly.
+    pub fn to_overlay_env(&self) -> String {
+        let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let border_strong = lerp_color(self.outline, self.accent_a, 0.35);
+        let subtle = lerp_color(self.muted, self.window, 0.38);
+        format!(
+            "bg={};bg-elevated={};surface={};surface-hover={};border={};border-strong={};fg={};fg-muted={};fg-subtle={};accent={};ok={};warn={};danger={}",
+            hex(self.panel),
+            hex(self.window),
+            hex(self.card),
+            hex(self.card_hi),
+            hex(self.outline),
+            hex(border_strong),
+            hex(self.text),
+            hex(self.muted),
+            hex(subtle),
+            hex(self.accent_a),
+            hex(self.success),
+            hex(self.warning),
+            hex(self.danger),
+        )
+    }
+
     pub fn apply(&self, ctx: &egui::Context, dark: bool, animations: bool) {
         let mut v = if dark { Visuals::dark() } else { Visuals::light() };
         v.panel_fill = self.window;

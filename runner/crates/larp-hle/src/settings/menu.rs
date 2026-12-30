@@ -753,14 +753,14 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let mut title = vec![span(1, "Infinite", Tone::Heading)];
+    let mut column = 36;
+    for (i, name) in ["Graphics", "Advanced", "Controls"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
-            format!("[{name}]")
+            format!("[ {name} ]")
         } else {
-            format!(" {name} ")
+            format!("  {name}  ")
         };
         let width = text.len() as u16 + 1;
         title.push(span(column, text, tone));

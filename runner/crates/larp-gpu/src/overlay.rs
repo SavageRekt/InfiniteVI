@@ -268,6 +268,25 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
+    /// Material You / Monet Expressive dark palette matching the Infinite
+    /// Launcher (`launcher/src/theme.rs`). Default for F9/F10 overlays when
+    /// `LARP_OVERLAY_THEME` is not explicitly set.
+    const MONET: Self = Self {
+        bg: [0x0f, 0x0e, 0x16],
+        bg_elevated: [0x15, 0x13, 0x1f],
+        surface: [0x1d, 0x1a, 0x2a],
+        surface_hover: [0x2a, 0x25, 0x3b],
+        border: [0x3c, 0x36, 0x52],
+        border_strong: [0x61, 0x56, 0x86],
+        fg: [0xf4, 0xf2, 0xfb],
+        fg_muted: [0xb4, 0xaf, 0xc7],
+        fg_subtle: [0x78, 0x72, 0x8c],
+        accent: [0xa7, 0x8b, 0xfa],
+        ok: [0x4a, 0xde, 0x80],
+        warn: [0xfb, 0xbf, 0x24],
+        danger: [0xf8, 0x71, 0x71],
+    };
+
     const EMBER: Self = Self {
         bg: [0x0c, 0x0b, 0x0a],
         bg_elevated: [0x14, 0x12, 0x10],
@@ -366,6 +385,7 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "monet" | "expressive" | "infinite" => Some(Self::MONET),
             "ember" => Some(Self::EMBER),
             "obsidian" => Some(Self::OBSIDIAN),
             "paper" => Some(Self::PAPER),
@@ -377,7 +397,7 @@ impl OverlayPalette {
     }
 
     fn parse(spec: &str) -> Self {
-        let mut p = Self::EMBER;
+        let mut p = Self::MONET;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("preset") {
@@ -426,7 +446,7 @@ fn palette() -> &'static OverlayPalette {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::EMBER)
+            .unwrap_or(OverlayPalette::MONET)
     })
 }
 

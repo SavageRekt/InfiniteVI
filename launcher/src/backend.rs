@@ -1154,6 +1154,10 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     }
     cmd.env("LARP_CACHE_DIR", to_wine_path(&cache));
     cmd.env("LARP_DATA_DIR", to_wine_path(&data));
+    // Sync the launcher's active Monet / Material You Expressive theme tokens
+    // into the in-game F9/F10 overlays so both share one unified palette.
+    let overlay_theme = crate::theme::Palette::from_settings(&cfg.theme, None).to_overlay_env();
+    cmd.env("LARP_OVERLAY_THEME", overlay_theme);
     let ipc_dir = crate::ipc::ipc_dir_from_data(&data);
     let _ = std::fs::create_dir_all(&ipc_dir);
     cmd.env("INFINITE_IPC_DIR", to_wine_path(&ipc_dir));

@@ -1023,6 +1023,21 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    // Disabling `advancedGraphics.motionBlur` (+0x56C) skips the title's coupled
+    // post-composite/color pass, causing color/contrast/gamma washout. Keep +0x56C
+    // enabled and zero `motionBlurLimit` (+0x570) and `motionBlurScale` (+0x574)
+    // so Motion Blur OFF gives identical colors with zero velocity blur.
+    if s.opts
+        .iter()
+        .any(|o| o.def.key == "motion_blur" && o.written() == Some(0.0))
+    {
+        // SAFETY: offsets +0x56C, +0x570, +0x574 lie within BLOCK_SIZE bytes of `block`.
+        unsafe {
+            write(block, 0x56C, Kind::Bool, 1.0);
+            write(block, 0x570, Kind::F32, 0.0);
+            write(block, 0x574, Kind::F32, 0.0);
+        }
+    }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {

@@ -31,10 +31,31 @@ pub(crate) fn anisotropy_floor() -> u32 {
     *FLOOR.get_or_init(|| {
         std::env::var("LARP_ANISOTROPY")
             .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|n| n.clamp(1, 16))
+            .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse::<u32>().ok())
+            .map(|n| match n {
+                n if n >= 16 => 16,
+                n if n >= 8 => 8,
+                n if n >= 4 => 4,
+                n if n >= 2 => 2,
+                _ => 1,
+            })
             .unwrap_or(16)
     })
+}
+
+/// Upgrades plain or comparison linear filtering samplers with a mip range to
+/// anisotropic filtering of at least `strength` (adapted from Suspect Native `aniso.rs`).
+/// Preserves point samplers, flat LOD ranges (`MinLOD >= MaxLOD`), and min/max reductions.
+pub(crate) fn apply_anisotropy(mut desc: D3D12_SAMPLER_DESC, strength: u32) -> D3D12_SAMPLER_DESC {
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    let point = filter & 0x40 == 0 && filter & 0x14 == 0;
+    if strength < 2 || reduction > 1 || desc.MinLOD >= desc.MaxLOD || point {
+        return desc;
+    }
+    desc.Filter = D3D12_FILTER(0x55 | (reduction << 7));
+    desc.MaxAnisotropy = desc.MaxAnisotropy.max(strength).min(16);
+    desc
 }
 
 impl Fields {
@@ -58,7 +79,7 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
-        D3D12_SAMPLER_DESC {
+        let desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
@@ -79,7 +100,8 @@ impl Fields {
             } else {
                 self.max_lod
             },
-        }
+        };
+        apply_anisotropy(desc, anisotropy_floor())
     }
 }
 

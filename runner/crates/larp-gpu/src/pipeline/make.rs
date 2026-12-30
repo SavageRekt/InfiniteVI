@@ -2899,10 +2899,28 @@ impl GlassPolicy {
         amd: bool,
         read: impl FnOnce() -> Result<String, std::env::VarError>,
     ) -> bool {
-        if !amd || !hash.eq_ignore_ascii_case("cad3ecfdcdcf2a7d") {
+        if !amd {
             return false;
         }
         let device = self.device.load(Ordering::Relaxed);
+        // AMD RX 9000 (RDNA 4, 0x75xx) Adrenalin 26.11.2 shader compiler crash workaround
+        // (ported from Suspect Native v3.2.0 / Darner).
+        if (0x7500..=0x75FF).contains(&device)
+            && matches!(
+                hash.to_ascii_lowercase().as_str(),
+                "a567b9ef845fb680" | "878933b499cfa14d" | "c1eee35dbc50a9ef"
+            )
+        {
+            tracing::warn!(
+                device = format_args!("{device:#06x}"),
+                hash,
+                "pipelines: skipping compute shader for AMD RX 9000 shader compiler crash workaround"
+            );
+            return true;
+        }
+        if !hash.eq_ignore_ascii_case("cad3ecfdcdcf2a7d") {
+            return false;
+        }
         let safe = glass_safe_device(device);
         // Report what this process actually received on the first glass decision (#1142).
         let asked = self.asked.get_or_init(|| {

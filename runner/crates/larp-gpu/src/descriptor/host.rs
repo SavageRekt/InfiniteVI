@@ -2854,6 +2854,8 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _, shape)| (kept, 0, shape))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
                 match make_shaped(&view, at) {
                     Ok(kept) => kept,
@@ -3163,6 +3165,22 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         base + buffer.FirstElement * element,
         u64::from(buffer.NumElements) * element,
     ))
+}
+
+/// A sampler's record in a heap of views: stale frame-allocator memory can
+/// leave a sampler record in a CBV/SRV/UAV slot. D3D12 allows `CreateSampler`
+/// only in a sampler heap; on AMD (RX 9070 XT) writing one into a view heap
+/// corrupts a CPU descriptor entry and faults. Adapted from Suspect Native / Darner.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -4628,11 +4646,14 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::mip_bias::adjust(unsafe {
-                std::ptr::from_ref(words)
-                    .cast::<D3D12_SAMPLER_DESC>()
-                    .read_unaligned()
-            });
+            let desc = crate::sampler::apply_anisotropy(
+                crate::mip_bias::adjust(unsafe {
+                    std::ptr::from_ref(words)
+                        .cast::<D3D12_SAMPLER_DESC>()
+                        .read_unaligned()
+                }),
+                crate::sampler::anisotropy_floor(),
+            );
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))
