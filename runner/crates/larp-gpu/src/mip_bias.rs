@@ -224,6 +224,20 @@ fn apply_with_mode(mut desc: D3D12_SAMPLER_DESC, mode: Mode, offset: f32) -> (D3
     (desc, verdict)
 }
 
+/// Standard upscaler render-to-display ratios primed deterministically in
+/// `pipeline::samplers::prime` so static-sampler pipelines cache across runs.
+pub(crate) const STANDARD_RATIOS: [f32; 6] = [1.0, 0.77, 0.6667, 0.58, 0.5, 0.3333];
+
+fn snap_static_ratio(ratio: Option<f32>) -> Option<f32> {
+    ratio.map(|r| {
+        STANDARD_RATIOS
+            .iter()
+            .copied()
+            .find(|&s| (r - s).abs() <= 0.015)
+            .unwrap_or(r)
+    })
+}
+
 /// Adjust a root-signature static sampler's `MipLODBias` using the same rules
 /// and mode guards as dynamic samplers.
 pub(crate) fn adjust_static_bias(
@@ -233,11 +247,30 @@ pub(crate) fn adjust_static_bias(
     max_lod: f32,
     mip_lod_bias: f32,
 ) -> f32 {
+    adjust_static_bias_for_ratio(
+        filter,
+        comparison,
+        min_lod,
+        max_lod,
+        mip_lod_bias,
+        snap_static_ratio(render_ratio()),
+    )
+}
+
+/// Adjust a root-signature static sampler's `MipLODBias` for a specific
+/// render-to-display ratio (`None`: upscaler off).
+pub(crate) fn adjust_static_bias_for_ratio(
+    filter: u32,
+    comparison: u32,
+    min_lod: f32,
+    max_lod: f32,
+    mip_lod_bias: f32,
+    ratio: Option<f32>,
+) -> f32 {
     let mode = mode();
     if mode == Mode::Off {
         return mip_lod_bias;
     }
-    let ratio = render_ratio();
     let (out, _) = compute_bias(
         filter as i32,
         D3D12_COMPARISON_FUNC(comparison as i32),

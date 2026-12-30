@@ -72,6 +72,7 @@ const GENERATION: u32 = 2;
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    primed_len: usize,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -81,40 +82,70 @@ unsafe impl Send for Made {}
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
+fn adjusted_title_samplers() -> Vec<Words> {
+    let mut list = TITLE.to_vec();
+    let aniso_floor = crate::sampler::anisotropy_floor();
+    for ratio in std::iter::once(None).chain(crate::mip_bias::STANDARD_RATIOS.iter().copied().map(Some)) {
+        for &w in &TITLE {
+            let mut adj = w;
+            adj[4] = crate::mip_bias::adjust_static_bias_for_ratio(
+                w[0],
+                w[6],
+                f32::from_bits(w[8]),
+                f32::from_bits(w[9]),
+                f32::from_bits(w[4]),
+                ratio,
+            )
+            .to_bits();
+            if w[0] & 0x40 != 0 {
+                adj[5] = w[5].max(aniso_floor).clamp(1, 16);
+            }
+            if !list.contains(&adj) {
+                list.push(adj);
+            }
+        }
+    }
+    list
+}
+
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let list = adjusted_title_samplers();
+    let mut roots = Vec::with_capacity(list.len());
+    for w in &list {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), primed_len: 0, _roots: roots }));
                 return;
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let primed_len = list.len();
+    tracing::info!(samplers = primed_len, "static samplers: made first, in a fixed order (NVIDIA)");
+    let _ = MADE.set(Mutex::new(Made { samplers: list, primed_len, _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
-/// name: a later run never reads the blob. Call before the root signature is
-/// made.
+/// For a sampler not in [`TITLE`] (or its primed adjustments) the place is
+/// this run's own, and so is the name: a later run never reads the blob. Call
+/// before the root signature is made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: list, _roots: roots } = &mut *made;
+    let primed_len = made.primed_len;
+    let Made { samplers: list, _roots: roots, .. } = &mut *made;
     places_in(
         list,
+        primed_len,
         samplers,
         || {
             RUN_OWN.set(true);
@@ -158,6 +189,7 @@ pub(crate) fn identity() -> &'static [u8] {
 
 fn places_in(
     made: &mut Vec<Words>,
+    primed_len: usize,
     samplers: &[StaticSampler],
     run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words),
@@ -171,21 +203,28 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        let run_id = (place >= primed_len).then(&run);
+        let extra = (place >= TITLE.len() && place < primed_len).then_some(w);
+        places.push((place as u32, run_id, extra));
     }
     encode(&places)
 }
 
-fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
+fn encode(places: &[(u32, Option<u128>, Option<Words>)]) -> Vec<u8> {
     if places.is_empty() {
         return Vec::new();
     }
     let mut name = b"sampler places".to_vec();
     name.extend(GENERATION.to_le_bytes());
-    for &(place, run) in places {
+    for &(place, run, extra) in places {
         name.extend(place.to_le_bytes());
         if let Some(run) = run {
             name.extend(run.to_le_bytes());
+        }
+        if let Some(words) = extra {
+            for word in words {
+                name.extend(word.to_le_bytes());
+            }
         }
     }
     name
@@ -294,16 +333,16 @@ mod tests {
         let mut made = TITLE.to_vec();
 
         for (i, w) in TITLE.iter().enumerate() {
-            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            let now = places_in(&mut made, TITLE.len(), &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
             assert_eq!(now, tag(&[i as u32]));
         }
-        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        let two = places_in(&mut made, TITLE.len(), &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
         assert_eq!(two, tag(&[3, 5]));
         assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
 
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
-        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+        let first = places_in(&mut made, TITLE.len(), &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
             assert_eq!(*w, other);
             made_now.set(made_now.get() + 1);
         });
@@ -311,7 +350,7 @@ mod tests {
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
-        assert!(places_in(&mut made, &[], run, |_| unreachable!()).is_empty());
+        assert!(places_in(&mut made, TITLE.len(), &[], run, |_| unreachable!()).is_empty());
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
     }
 }

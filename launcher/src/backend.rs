@@ -1254,7 +1254,11 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     if cfg.resolution != "default" {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
     }
-    cmd.env("LARP_UPSCALER", &cfg.upscaler);
+    // "auto" is the runtime's own choice (DLSS when its files are there): not a value the runtime's option takes.
+    if !cfg.upscaler.trim().eq_ignore_ascii_case("auto") {
+        cmd.env("LARP_UPSCALER", &cfg.upscaler);
+    }
+    // (Hustler Native switches DLSS and Streamline on by itself when NVIDIA's files are beside it.)
     if cfg.upscaler_scale != "default" {
         let scale_val = match cfg.upscaler_scale.trim().to_ascii_lowercase().replace('_', " ").as_str() {
             "native" | "dlaa" => "1.0".to_string(),
