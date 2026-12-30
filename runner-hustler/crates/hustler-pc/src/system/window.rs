@@ -257,7 +257,7 @@ fn change(window: HWND, whole: bool) {
 extern "system" fn create(
     more: u32,
     class: *const u8,
-    name: *const u8,
+    _name: *const u8,
     _style: u32,
     _x: i32,
     _y: i32,
@@ -274,9 +274,20 @@ extern "system" fn create(
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
-    // SAFETY: the engine's class and name; a window of the thread that asks for it.
-    let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
+    // SAFETY: the engine's class and our branded title; a window of the thread that asks for it.
+    let window = unsafe { CreateWindowExA(more, class, c"Infinite".as_ptr().cast::<u8>(), style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
     if !window.is_null() {
+        // Bind embedded Infinite PE icon (Resource ID 1) if present in the host executable.
+        unsafe {
+            let icon_big = LoadImageW(instance, 1usize as *const u16, IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR);
+            let icon_small = LoadImageW(instance, 1usize as *const u16, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+            if !icon_big.is_null() {
+                SendMessageW(window, WM_SETICON, ICON_BIG as usize, icon_big as isize);
+            }
+            if !icon_small.is_null() {
+                SendMessageW(window, WM_SETICON, ICON_SMALL as usize, icon_small as isize);
+            }
+        }
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);
         // (Before anybody can ask for it.)

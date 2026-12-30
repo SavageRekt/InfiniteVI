@@ -105,6 +105,9 @@ pub struct LauncherApp {
     pub selected_notes_idx: usize,
     pub selected_install_tag: String,
     pub warming_shaders: Arc<AtomicBool>,
+    pub building_shaders: Arc<AtomicBool>,
+    pub shader_build_status: Arc<Mutex<String>>,
+    pub shader_build_error: Arc<Mutex<Option<String>>>,
     pub mod_entries: Vec<ModEntry>,
     pub mod_menu_statuses: [ModMenuStatus; 2],
     pub mod_menu_latest: Arc<Mutex<[Option<String>; 2]>>,
@@ -530,6 +533,9 @@ impl LauncherApp {
         let mod_menu_latest: Arc<Mutex<[Option<String>; 2]>> = Arc::new(Mutex::new([None, None]));
         let installing = Arc::new(AtomicBool::new(false));
         let warming_shaders = Arc::new(AtomicBool::new(false));
+        let building_shaders = Arc::new(AtomicBool::new(false));
+        let shader_build_status = Arc::new(Mutex::new(String::new()));
+        let shader_build_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let mod_busy = Arc::new(AtomicBool::new(false));
         {
             let (cfg, slot, rels_slot, tx, busy, up_slot, menu_slot, ctx) = (
@@ -558,16 +564,16 @@ impl LauncherApp {
                         Vec::new()
                     }
                 };
-                let l_rel = all_rels.first().cloned();
+                let l_rel = backend::pick_channel_release(&all_rels, cfg.beta_channel);
                 let l_newer = l_rel
                     .as_ref()
-                    .is_some_and(|r| backend::is_newer(&r.tag_name, env!("CARGO_PKG_VERSION")));
+                    .is_some_and(|r| backend::is_actionable_release(r, cfg.beta_channel, env!("CARGO_PKG_VERSION")));
                 let rel = l_rel.clone();
                 let newer = if AppConfig::bundled_runner_dir().is_some() || cfg!(target_os = "windows") {
                     l_newer
                 } else {
                     match (&rel, cfg.installed_version()) {
-                        (Some(r), Some(have)) => backend::is_newer(&r.tag_name, &have),
+                        (Some(r), Some(have)) => backend::is_actionable_release(r, cfg.beta_channel, &have),
                         _ => false,
                     }
                 };
@@ -666,6 +672,9 @@ impl LauncherApp {
             selected_notes_idx: 0,
             selected_install_tag: String::new(),
             warming_shaders,
+            building_shaders,
+            shader_build_status,
+            shader_build_error,
             mod_entries,
             mod_menu_statuses,
             mod_menu_latest,
@@ -888,7 +897,97 @@ impl LauncherApp {
 
     fn launcher_update(&self) -> Option<ReleaseInfo> {
         let rel = self.launcher_latest.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-        backend::is_newer(&rel.tag_name, env!("CARGO_PKG_VERSION")).then_some(rel)
+        backend::is_actionable_release(&rel, self.config.beta_channel, env!("CARGO_PKG_VERSION")).then_some(rel)
+    }
+
+    fn channel_switch_label(&self, rel: &ReleaseInfo) -> String {
+        let cur = env!("CARGO_PKG_VERSION");
+        if self.config.beta_channel && !backend::is_prerelease_version(cur) && backend::is_prerelease_release(rel) {
+            "Switch to Beta (Hustler Native)".to_string()
+        } else if !self.config.beta_channel && backend::is_prerelease_version(cur) && !backend::is_prerelease_release(rel) {
+            "Switch back to Stable (LARP)".to_string()
+        } else {
+            format!("Download & Update to {}", rel.tag_name)
+        }
+    }
+
+    fn start_build_shaders(&mut self) {
+        if self.building_shaders.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        *self.shader_build_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.shader_build_status.lock().unwrap_or_else(|e| e.into_inner()) =
+            "Running shadermaker.exe to build render.pack...".to_string();
+        let cfg = self.config.clone();
+        let running = self.running.clone();
+        let tx = self.log_tx.clone();
+        let busy = self.building_shaders.clone();
+        let status_slot = self.shader_build_status.clone();
+        let err_slot = self.shader_build_error.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let res = backend::run_shadermaker(&cfg, &running, &tx);
+            match res {
+                Ok(()) => {
+                    *status_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                        "Shader pack built (render.pack ready).".to_string();
+                    *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                Err(e) => {
+                    backend::push_log(&tx, LogKind::Error, format!("Hustler shader build failed: {e}"));
+                    *status_slot.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+                    *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                }
+            }
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+
+    fn hustler_setup_banner(&mut self, ui: &mut Ui, pal: &Palette) {
+        if !self.config.is_hustler() {
+            return;
+        }
+        let missing = self.config.hustler_missing_artifacts();
+        let build_err = self.shader_build_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let build_status = self.shader_build_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let building = self.building_shaders.load(Ordering::Acquire);
+        if missing.is_empty() && build_err.is_none() && !building {
+            return;
+        }
+        card()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.2_f32, if build_err.is_some() { pal.danger } else { pal.warning }))
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if !missing.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Hustler Native setup needed: missing {}", missing.join(", ")))
+                                .size(13.0)
+                                .color(pal.warning),
+                        );
+                    } else if building {
+                        ui.label(RichText::new("Building Hustler shaders...").size(13.0).color(pal.warning));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn_label = if building { "Building Shaders..." } else { "Build Shaders Now" };
+                        if ui.add_enabled(!building, |ui: &mut Ui| pill(ui, btn_label, true, pal)).clicked() {
+                            self.start_build_shaders();
+                        }
+                    });
+                });
+                if building && !build_status.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(&build_status).size(12.0).color(pal.muted));
+                }
+                if let Some(err) = build_err {
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(err).size(12.0).color(pal.danger));
+                }
+            });
+        ui.add_space(8.0);
     }
 
     fn check_launcher_update(&mut self) {
@@ -1216,12 +1315,19 @@ impl LauncherApp {
             ui.add_space(8.0);
         } else if let Some(rel) = self.launcher_update() {
             let updating = self.launcher_updating.load(Ordering::Acquire);
+            let switch_lbl = self.channel_switch_label(&rel);
+            let is_switch = switch_lbl.starts_with("Switch ");
             card().fill(pal.card).inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Launcher {} is available", rel.tag_name)).size(14.0).color(pal.warning));
+                    let banner_txt = if is_switch {
+                        format!("{switch_lbl} ({})", rel.tag_name)
+                    } else {
+                        format!("Launcher {} is available", rel.tag_name)
+                    };
+                    ui.label(RichText::new(banner_txt).size(14.0).color(pal.warning));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if updating { "Updating..." } else { "Update now" };
+                        let label = if updating { "Updating..." } else { switch_lbl.as_str() };
                         if ui.add_enabled(!updating, |ui: &mut Ui| pill(ui, label, true, pal)).clicked() {
                             self.start_launcher_update(rel.clone());
                         }
@@ -1241,6 +1347,8 @@ impl LauncherApp {
             });
             ui.add_space(8.0);
         }
+
+        self.hustler_setup_banner(ui, pal);
 
         // Port-Gellhorn style Post-Crash / Stall Self-Healing Banner
         if let Some(report) = self.last_crash.clone() {
@@ -1903,6 +2011,7 @@ impl LauncherApp {
 
     fn setup_page(&mut self, ui: &mut Ui, pal: &Palette) {
         heading(ui, "Setup", "Three steps and you are in the game.", pal);
+        self.hustler_setup_banner(ui, pal);
         let mut changed = false;
 
         card().fill(pal.card).show(ui, |ui| {
@@ -3610,12 +3719,22 @@ impl LauncherApp {
                 );
                 if self.config.is_hustler() {
                     let missing = self.config.hustler_missing_artifacts();
+                    let building = self.building_shaders.load(Ordering::Acquire);
                     if !missing.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Hustler Native setup needed: missing {}", missing.join(", ")))
-                                .size(11.5)
-                                .color(pal.warning),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Hustler Native setup needed: missing {}", missing.join(", ")))
+                                    .size(11.5)
+                                    .color(pal.warning),
+                            );
+                            let btn_lbl = if building { "Building Shaders..." } else { "Build Shaders Now" };
+                            if ui.add_enabled(!building, |ui: &mut Ui| pill(ui, btn_lbl, true, pal)).clicked() {
+                                self.start_build_shaders();
+                            }
+                        });
+                    }
+                    if let Some(err) = self.shader_build_error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                        ui.label(RichText::new(err).size(11.5).color(pal.danger));
                     }
                     ui.label(
                         RichText::new("Pre-flight note: Hustler Native requires Resizable BAR enabled in BIOS and Windows Developer Mode off for optimal driver caching.")
@@ -3626,7 +3745,7 @@ impl LauncherApp {
                 ui.add_space(4.0);
                 if ui
                     .checkbox(&mut self.config.auto_update_launcher, "Auto update InfiniteVI (runner + launcher) when opened")
-                    .on_hover_text("Automatically downloads InfiniteVI-win64-*.zip and updates infinite.exe, shader-replace/, and infinite-launcher.exe together.")
+                    .on_hover_text("Automatically downloads InfiniteVI-win64-*.zip and updates runner binaries and infinite-launcher.exe together.")
                     .changed()
                 {
                     self.config.auto_update = self.config.auto_update_launcher;
@@ -3634,12 +3753,12 @@ impl LauncherApp {
                 }
                 if ui
                     .checkbox(&mut self.config.beta_channel, "Receive Beta / Pre-release Builds (Hustler Native)")
-                    .on_hover_text("Includes GitHub pre-releases (e.g. v0.2.0-beta.1 with Hustler Native). Uncheck to stay on Stable LARP releases.")
+                    .on_hover_text("Includes GitHub pre-releases (e.g. v0.2.0-beta.2 with Hustler Native). Uncheck to switch back to Stable LARP releases.")
                     .changed()
                 {
                     changed = true;
                     let title = format!(
-                        "InfiniteVI Launcher v{} [{} \u{b7} {}]",
+                        "Infinite v{} [{} \u{2022} {}]",
                         env!("CARGO_PKG_VERSION"),
                         if self.config.beta_channel { "Beta" } else { "Stable" },
                         self.config.active_engine()
@@ -3659,7 +3778,7 @@ impl LauncherApp {
                         let label = if updating {
                             format!("Updating to {}...", rel.tag_name)
                         } else {
-                            format!("Download & Update to {}", rel.tag_name)
+                            self.channel_switch_label(&rel)
                         };
                         if ui.add_enabled(!updating, |ui: &mut Ui| pill(ui, &label, true, pal)).clicked() {
                             self.start_launcher_update(rel);
@@ -4360,6 +4479,7 @@ impl eframe::App for LauncherApp {
             || self.cache_scan_busy.load(Ordering::Acquire)
             || self.launcher_updating.load(Ordering::Acquire)
             || self.launcher_checking.load(Ordering::Acquire)
+            || self.building_shaders.load(Ordering::Acquire)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }

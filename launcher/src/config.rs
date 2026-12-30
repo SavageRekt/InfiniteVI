@@ -588,10 +588,15 @@ impl AppConfig {
         None
     }
 
+    /// Returns the directory holding the active runner binaries (bundled next to
+    /// the launcher when present, otherwise `install_dir/bin`).
+    pub fn runner_dir(&self) -> PathBuf {
+        Self::bundled_runner_dir().unwrap_or_else(|| self.install_dir.join("bin"))
+    }
+
     /// Returns the detected engine name (`"Hustler"` or `"LARP"`).
     pub fn active_engine(&self) -> &'static str {
-        let dir = Self::bundled_runner_dir()
-            .unwrap_or_else(|| self.install_dir.join("bin"));
+        let dir = self.runner_dir();
         if dir.join("hustler.exe").is_file() {
             "Hustler"
         } else {
@@ -607,12 +612,16 @@ impl AppConfig {
     /// Returns missing Hustler Native runtime artifacts (`hustler_game.dll`, `render.pack`,
     /// `render.pipelines`) beside the runner directory.
     pub fn hustler_missing_artifacts(&self) -> Vec<&'static str> {
-        let dir = Self::bundled_runner_dir()
-            .unwrap_or_else(|| self.install_dir.join("bin"));
+        let dir = self.runner_dir();
         ["hustler_game.dll", "render.pack", "render.pipelines"]
             .into_iter()
             .filter(|f| !dir.join(f).is_file())
             .collect()
+    }
+
+    /// Whether `shadermaker.exe` needs to run to produce `render.pack`.
+    pub fn hustler_needs_shadermaker(&self) -> bool {
+        self.is_hustler() && !self.runner_dir().join("render.pack").is_file()
     }
 
     pub fn runner_source(&self) -> (&'static str, PathBuf) {
