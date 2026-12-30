@@ -61,7 +61,11 @@ pub(crate) fn hold_back(mode: Option<f64>) {
 
 fn wanted() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var("LARP_PC_STREAMLINE").is_ok_and(|v| v.trim() == "1"))
+    *WANTED.get_or_init(|| match std::env::var("LARP_PC_STREAMLINE") {
+        Ok(v) if matches!(v.trim(), "0" | "off" | "false") => false,
+        Ok(v) if matches!(v.trim(), "1" | "on" | "true") => true,
+        _ => folder().join("sl.interposer.dll").is_file(),
+    })
 }
 
 /// Whether the two options do something: asked for, and nothing has failed (so far).
@@ -70,8 +74,13 @@ pub(crate) fn there() -> bool {
 }
 
 fn folder() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LARP_PC_STREAMLINE_PATH").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+    for var in ["LARP_PC_STREAMLINE_PATH", "LARP_STREAMLINE_DIR"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(dir);
+            if path.join("sl.interposer.dll").is_file() || var == "LARP_PC_STREAMLINE_PATH" {
+                return path;
+            }
+        }
     }
     let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("streamline")));
     beside.unwrap_or_else(|| PathBuf::from("streamline"))

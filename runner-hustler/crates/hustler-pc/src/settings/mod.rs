@@ -115,6 +115,16 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => Some(1.0),
             _ => None,
         },
+        Target::Upscaler if matches!(word.as_str(), "auto" | "default") => Some(if dlss::there() { 1.0 } else { 0.0 }),
+        Target::UpscalerScale => match word.replace('_', " ").as_str() {
+            "native" | "dlaa" => Some(1.0),
+            "ultra quality" | "ultraquality" => Some(0.77),
+            "quality" => Some(2.0 / 3.0),
+            "balanced" => Some(0.58),
+            "performance" | "perf" => Some(0.5),
+            "ultra performance" | "ultraperformance" => Some(1.0 / 3.0),
+            _ => choice(of, text).flatten().map(|i| of.choices[i].value).or_else(|| part(text, 0.33, 1.0)),
+        },
         _ => match (choice(of, text).flatten(), word.as_str()) {
             (Some(i), _) => Some(of.choices[i].value),
             (None, "off" | "false" | "no") => Some(0.0),

@@ -378,9 +378,15 @@ fn preset_name(preset: u32) -> String {
 }
 
 
-/// Whether DLSS is asked for.
+/// Whether DLSS is asked for: explicitly via `LARP_PC_DLSS=1`, or automatically when
+/// `LARP_PC_DLSS` is not `0`/`off` and `nvngx_dlss.dll` is present in the DLSS folder.
 pub(crate) fn wanted() -> bool {
-    std::env::var("LARP_PC_DLSS").is_ok_and(|v| v.trim() == "1")
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| match std::env::var("LARP_PC_DLSS") {
+        Ok(v) if matches!(v.trim(), "0" | "off" | "false") => false,
+        Ok(v) if matches!(v.trim(), "1" | "on" | "true") => true,
+        _ => std::path::Path::new(&folder()).join("nvngx_dlss.dll").is_file(),
+    })
 }
 
 /// It was made ready, and that did not work.

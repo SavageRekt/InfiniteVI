@@ -105,13 +105,15 @@ pub(crate) extern "system" fn posted(token: u64) -> u64 {
     // SAFETY: the function whose place this took.
     let engine: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POSTS.load(Acquire)) };
     super::dlss::frame_begins();
-    let built = BUILT.swap(0, Relaxed);
-    if token == 0 && streamline::reflex_ready() {
-        let frame = if built != 0 { (built, true) } else { (number(), false) };
-        if let Some(row) = row().as_mut() {
-            row.posted.push_back(frame);
-            while row.posted.len() > POSTED {
-                row.posted.pop_front();
+    if token == 0 {
+        let built = BUILT.swap(0, Relaxed);
+        if streamline::reflex_ready() {
+            let frame = if built != 0 { (built, true) } else { (number(), false) };
+            if let Some(row) = row().as_mut() {
+                row.posted.push_back(frame);
+                while row.posted.len() > POSTED {
+                    row.posted.pop_front();
+                }
             }
         }
     }
