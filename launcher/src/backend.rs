@@ -65,6 +65,8 @@ pub struct ReleaseInfo {
     pub tag_name: String,
     #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
     pub assets: Vec<ReleaseAsset>,
 }
 
@@ -1024,32 +1026,76 @@ pub fn latest_release(repo: &str, token: Option<&str>) -> Option<ReleaseInfo> {
     fetch_releases(repo, token).ok()?.into_iter().next()
 }
 
-/// Parses a version string (with or without leading `v`/`V`, e.g. `"v0.1.4"`, `"0.1.4"`, `"v0.1.4-rc1"`)
-/// into strict `(major, minor, patch)` semver components.
-pub fn parse_semver(ver: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = ver.trim();
-    let stripped = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let core = stripped.split(['-', '+']).next().unwrap_or(stripped);
-    if core.is_empty() {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    /// `None` for stable releases (which sort AFTER any pre-release of the same
+    /// `major.minor.patch`), `Some((label, num))` for tags like `0.2.0-beta.1`.
+    pre: Option<(String, u64)>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some((la, na)), Some((lb, nb))) => la.cmp(lb).then_with(|| na.cmp(nb)),
+            })
     }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(tag: &str) -> Option<SemVer> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    let (core, pre_str) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
     let mut parts = core.split('.');
     let major: u64 = parts.next()?.trim().parse().ok()?;
     let minor: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
     let patch: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
-    Some((major, minor, patch))
+    let pre = pre_str.map(|p| {
+        if let Some((label, num)) = p.split_once('.') {
+            (label.to_ascii_lowercase(), num.trim().parse::<u64>().unwrap_or(0))
+        } else {
+            (p.to_ascii_lowercase(), 0)
+        }
+    });
+    Some(SemVer { major, minor, patch, pre })
 }
 
-/// Whether `latest` is strictly newer than `have` using `(major, minor, patch)` semver
-/// after stripping any leading `v`/`V`.
+/// Whether `latest` is strictly newer than `have` using full semver with
+/// pre-release ordering (`0.2.0 > 0.2.0-beta.2 > 0.2.0-beta.1 > 0.1.7`).
 pub fn is_newer(latest: &str, have: &str) -> bool {
     match (parse_semver(latest), parse_semver(have)) {
         (Some(lat), Some(cur)) => lat > cur,
         _ => false,
     }
+}
+
+/// Selects the appropriate release for the active channel (`beta_channel = false`
+/// ignores pre-releases; `beta_channel = true` includes pre-releases and picks
+/// the highest semver tag).
+pub fn pick_channel_release(releases: &[ReleaseInfo], beta_channel: bool) -> Option<ReleaseInfo> {
+    releases
+        .iter()
+        .filter(|r| beta_channel || !r.prerelease)
+        .max_by(|a, b| match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
+            (Some(sa), Some(sb)) => sa.cmp(&sb),
+            _ => std::cmp::Ordering::Equal,
+        })
+        .cloned()
 }
 
 /// Atomically writes `data` to `path`, retrying transient `PermissionDenied`
@@ -2303,7 +2349,10 @@ fn extract_and_swap_in_dir(zip_path: &Path, current_exe: &Path, exe_dir: &Path, 
             cleanup_stage(&new_launcher_path, &stage_dir);
             format!("Cannot flush {}: {e}", target.display())
         })?;
-        if fname.eq_ignore_ascii_case("infinite.exe") || fname.eq_ignore_ascii_case("larp.exe") {
+        if fname.eq_ignore_ascii_case("infinite.exe")
+            || fname.eq_ignore_ascii_case("larp.exe")
+            || fname.eq_ignore_ascii_case("hustler.exe")
+        {
             got_runner = true;
         }
     }
@@ -2312,7 +2361,7 @@ fn extract_and_swap_in_dir(zip_path: &Path, current_exe: &Path, exe_dir: &Path, 
         cleanup_stage(&new_launcher_path, &stage_dir);
         return Err(format!(
             "{asset_name} is missing {} (all-in-one update aborted)",
-            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe" }
+            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe or hustler.exe" }
         ));
     }
 

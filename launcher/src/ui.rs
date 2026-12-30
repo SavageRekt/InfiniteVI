@@ -897,6 +897,7 @@ impl LauncherApp {
         }
         self.launcher_update_status = "Checking for InfiniteVI updates...".to_string();
         let tok = backend::resolve_token(&self.config.github_token);
+        let beta = self.config.beta_channel;
         let slot = self.launcher_latest.clone();
         let rels_slot = self.releases.clone();
         let latest_slot = self.latest.clone();
@@ -906,10 +907,10 @@ impl LauncherApp {
         std::thread::spawn(move || {
             match backend::fetch_releases(crate::config::LAUNCHER_REPO, tok.as_deref()) {
                 Ok(all) => {
-                    let first = all.first().cloned();
+                    let chosen = backend::pick_channel_release(&all, beta);
                     *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = first.clone();
-                    *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = first;
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = chosen.clone();
+                    *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = chosen;
                     *rels_slot.lock().unwrap_or_else(|e| e.into_inner()) = all;
                 }
                 Err(e) => {
@@ -3599,12 +3600,29 @@ impl LauncherApp {
                     }
                 });
                 ui.add_space(2.0);
+                let channel = if self.config.beta_channel { "Beta" } else { "Stable" };
+                let engine = self.config.active_engine();
                 ui.label(
-                    RichText::new(format!("Runner ({runner_src}): {}", runner_path.display()))
+                    RichText::new(format!("Channel: {channel}  \u{b7}  Engine: {engine}  \u{b7}  Runner ({runner_src}): {}", runner_path.display()))
                         .size(11.5)
                         .monospace()
                         .color(pal.muted),
                 );
+                if self.config.is_hustler() {
+                    let missing = self.config.hustler_missing_artifacts();
+                    if !missing.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Hustler Native setup needed: missing {}", missing.join(", ")))
+                                .size(11.5)
+                                .color(pal.warning),
+                        );
+                    }
+                    ui.label(
+                        RichText::new("Pre-flight note: Hustler Native requires Resizable BAR enabled in BIOS and Windows Developer Mode off for optimal driver caching.")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                }
                 ui.add_space(4.0);
                 if ui
                     .checkbox(&mut self.config.auto_update_launcher, "Auto update InfiniteVI (runner + launcher) when opened")
@@ -3613,6 +3631,21 @@ impl LauncherApp {
                 {
                     self.config.auto_update = self.config.auto_update_launcher;
                     changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.config.beta_channel, "Receive Beta / Pre-release Builds (Hustler Native)")
+                    .on_hover_text("Includes GitHub pre-releases (e.g. v0.2.0-beta.1 with Hustler Native). Uncheck to stay on Stable LARP releases.")
+                    .changed()
+                {
+                    changed = true;
+                    let title = format!(
+                        "InfiniteVI Launcher v{} [{} \u{b7} {}]",
+                        env!("CARGO_PKG_VERSION"),
+                        if self.config.beta_channel { "Beta" } else { "Stable" },
+                        self.config.active_engine()
+                    );
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    self.check_launcher_update();
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
