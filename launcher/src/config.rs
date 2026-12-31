@@ -216,8 +216,6 @@ pub struct AppConfig {
     pub mouse_keyboard: bool,
     pub auto_update: bool,
     pub auto_update_launcher: bool,
-    /// Opt-in to GitHub Pre-release / Beta builds (Hustler Native engine).
-    pub beta_channel: bool,
     pub custom_args: String,
     pub custom_env: String,
     pub custom_presets: Vec<CustomPreset>,
@@ -322,7 +320,6 @@ impl Default for AppConfig {
             mouse_keyboard: true,
             auto_update: false,
             auto_update_launcher: false,
-            beta_channel: false,
             custom_args: String::new(),
             custom_env: String::new(),
             custom_presets: Vec::new(),
@@ -574,15 +571,12 @@ impl AppConfig {
         !exe.as_os_str().is_empty() && exe.exists()
     }
 
-    /// Returns `std::env::current_exe().parent()` when a bundled runner (`infinite.exe`,
-    /// `larp.exe`, or `hustler.exe`) sits directly next to `infinite-launcher.exe`.
+    /// Returns `std::env::current_exe().parent()` when a bundled runner (`infinite.exe`
+    /// or `larp.exe`) sits directly next to `infinite-launcher.exe`.
     pub fn bundled_runner_dir() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
-        if dir.join("infinite.exe").is_file()
-            || dir.join("larp.exe").is_file()
-            || dir.join("hustler.exe").is_file()
-        {
+        if dir.join("infinite.exe").is_file() || dir.join("larp.exe").is_file() {
             return Some(dir.to_path_buf());
         }
         None
@@ -592,36 +586,6 @@ impl AppConfig {
     /// the launcher when present, otherwise `install_dir/bin`).
     pub fn runner_dir(&self) -> PathBuf {
         Self::bundled_runner_dir().unwrap_or_else(|| self.install_dir.join("bin"))
-    }
-
-    /// Returns the detected engine name (`"Hustler"` or `"LARP"`).
-    pub fn active_engine(&self) -> &'static str {
-        let dir = self.runner_dir();
-        if dir.join("hustler.exe").is_file() {
-            "Hustler"
-        } else {
-            "LARP"
-        }
-    }
-
-    /// Whether the detected engine is Hustler Native.
-    pub fn is_hustler(&self) -> bool {
-        self.active_engine() == "Hustler"
-    }
-
-    /// Returns missing Hustler Native runtime artifacts (`hustler_game.dll`, `render.pack`,
-    /// `render.pipelines`) beside the runner directory.
-    pub fn hustler_missing_artifacts(&self) -> Vec<&'static str> {
-        let dir = self.runner_dir();
-        ["hustler_game.dll", "render.pack", "render.pipelines"]
-            .into_iter()
-            .filter(|f| !dir.join(f).is_file())
-            .collect()
-    }
-
-    /// Whether `shadermaker.exe` needs to run to produce `render.pack`.
-    pub fn hustler_needs_shadermaker(&self) -> bool {
-        self.is_hustler() && !self.runner_dir().join("render.pack").is_file()
     }
 
     pub fn runner_source(&self) -> (&'static str, PathBuf) {

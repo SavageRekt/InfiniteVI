@@ -43,14 +43,17 @@ pub(crate) fn anisotropy_floor() -> u32 {
     })
 }
 
-/// Upgrades plain or comparison linear filtering samplers with a mip range to
-/// anisotropic filtering of at least `strength` (adapted from Suspect Native `aniso.rs`).
-/// Preserves point samplers, flat LOD ranges (`MinLOD >= MaxLOD`), and min/max reductions.
+/// Upgrades trilinear or already-anisotropic (plain or comparison) samplers with
+/// a mip range to anisotropic filtering of at least `strength`.
+/// Preserves point, mip-point, mixed point/linear, flat LOD (`MinLOD >= MaxLOD`),
+/// and min/max reduction samplers so bloom pyramids, specular downsamples, and
+/// LUTs are never corrupted.
 pub(crate) fn apply_anisotropy(mut desc: D3D12_SAMPLER_DESC, strength: u32) -> D3D12_SAMPLER_DESC {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let point = filter & 0x40 == 0 && filter & 0x14 == 0;
-    if strength < 2 || reduction > 1 || desc.MinLOD >= desc.MaxLOD || point {
+    let base = filter & 0x7F;
+    let is_trilinear_or_aniso = base == 0x15 || (base & 0x40) != 0;
+    if strength < 2 || reduction > 1 || desc.MinLOD >= desc.MaxLOD || !is_trilinear_or_aniso {
         return desc;
     }
     desc.Filter = D3D12_FILTER(0x55 | (reduction << 7));

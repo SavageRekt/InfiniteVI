@@ -652,6 +652,34 @@ pub fn resolve_token(cfg_token: &str) -> Option<String> {
     None
 }
 
+/// Fetches strictly `/repos/{repo}/releases/latest` (ignoring any drafts or pre-releases).
+pub fn fetch_latest_release(repo: &str, token: Option<&str>) -> Result<Option<ReleaseInfo>, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let mut req = http_agent()
+        .get(&url)
+        .set("User-Agent", concat!("Infinite/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/vnd.github+json");
+    if let Some(tok) = token {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let rel = req
+        .call()
+        .map_err(|e| {
+            let msg = format!("{e}");
+            if token.is_none() && (msg.contains("404") || msg.contains("401") || msg.contains("403")) {
+                "Auto-update unavailable (private repo — add GitHub token or download manually)".to_string()
+            } else {
+                format!("Release lookup failed: {msg}")
+            }
+        })?
+        .into_json::<ReleaseInfo>()
+        .map_err(|e| format!("Release parse failed: {e}"))?;
+    if rel.prerelease {
+        return Ok(None);
+    }
+    Ok(Some(rel))
+}
+
 pub fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<ReleaseInfo>, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
     let mut req = http_agent()
@@ -1031,21 +1059,11 @@ struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
-    /// `None` for stable releases (which sort AFTER any pre-release of the same
-    /// `major.minor.patch`), `Some((label, num))` for tags like `0.2.0-beta.1`.
-    pre: Option<(String, u64)>,
 }
 
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (&self.pre, &other.pre) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some((la, na)), Some((lb, nb))) => la.cmp(lb).then_with(|| na.cmp(nb)),
-            })
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch))
     }
 }
 
@@ -1057,84 +1075,21 @@ impl PartialOrd for SemVer {
 
 fn parse_semver(tag: &str) -> Option<SemVer> {
     let trimmed = tag.trim().trim_start_matches(['v', 'V']);
-    let (core, pre_str) = match trimmed.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (trimmed, None),
-    };
+    let core = trimmed.split('-').next()?;
     let mut parts = core.split('.');
     let major: u64 = parts.next()?.trim().parse().ok()?;
     let minor: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
     let patch: u64 = parts.next().unwrap_or("0").trim().parse().ok()?;
-    let pre = pre_str.map(|p| {
-        if let Some((label, num)) = p.split_once('.') {
-            (label.to_ascii_lowercase(), num.trim().parse::<u64>().unwrap_or(0))
-        } else {
-            (p.to_ascii_lowercase(), 0)
-        }
-    });
-    Some(SemVer { major, minor, patch, pre })
+    Some(SemVer { major, minor, patch })
 }
 
-/// Whether `latest` is strictly newer than `have` using full semver with
-/// pre-release ordering (`0.2.0 > 0.2.0-beta.2 > 0.2.0-beta.1 > 0.1.7`).
+/// Whether `latest` is strictly newer than `have` using clean `major.minor.patch` semver
+/// (strips leading `v`).
 pub fn is_newer(latest: &str, have: &str) -> bool {
     match (parse_semver(latest), parse_semver(have)) {
         (Some(lat), Some(cur)) => lat > cur,
         _ => false,
     }
-}
-
-/// Returns true if a release is a GitHub pre-release or has a pre-release tag
-/// (`-beta`, `-rc`, `-alpha`, case-insensitive).
-pub fn is_prerelease_release(r: &ReleaseInfo) -> bool {
-    if r.prerelease {
-        return true;
-    }
-    let tag = r.tag_name.to_ascii_lowercase();
-    tag.contains("-beta") || tag.contains("-rc") || tag.contains("-alpha")
-}
-
-/// Returns true if a version string itself is a pre-release tag.
-pub fn is_prerelease_version(tag: &str) -> bool {
-    let lower = tag.to_ascii_lowercase();
-    lower.contains("-beta") || lower.contains("-rc") || lower.contains("-alpha")
-}
-
-/// Selects the appropriate release for the active channel (`beta_channel = false`
-/// strictly ignores pre-releases; `beta_channel = true` includes pre-releases and
-/// picks the highest semver tag).
-pub fn pick_channel_release(releases: &[ReleaseInfo], beta_channel: bool) -> Option<ReleaseInfo> {
-    releases
-        .iter()
-        .filter(|r| beta_channel || !is_prerelease_release(r))
-        .max_by(|a, b| match (parse_semver(&a.tag_name), parse_semver(&b.tag_name)) {
-            (Some(sa), Some(sb)) => sa.cmp(&sb),
-            _ => std::cmp::Ordering::Equal,
-        })
-        .cloned()
-}
-
-/// Whether `rel` should be offered as an update or deliberate channel switch
-/// relative to `current_ver` and the active `beta_channel` setting:
-/// - Beta OFF while on Beta -> allow deliberate rollback to newest Stable release.
-/// - Beta ON while on Stable -> offer newest Beta/pre-release (or newer release).
-/// - Otherwise -> strictly require semver `is_newer(rel.tag_name, current_ver)`.
-pub fn is_actionable_release(rel: &ReleaseInfo, beta_channel: bool, current_ver: &str) -> bool {
-    if !beta_channel {
-        if is_prerelease_release(rel) {
-            return false;
-        }
-        // Deliberate rollback from Beta -> Stable (even if stable version < beta version).
-        if is_prerelease_version(current_ver) {
-            return true;
-        }
-        return is_newer(&rel.tag_name, current_ver);
-    }
-    // Beta channel ON: offer newer release, or switching from Stable to Beta.
-    if is_newer(&rel.tag_name, current_ver) {
-        return true;
-    }
-    !is_prerelease_version(current_ver) && is_prerelease_release(rel)
 }
 
 /// Atomically writes `data` to `path`, retrying transient `PermissionDenied`
@@ -1255,10 +1210,17 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
         cmd.env("LARP_RESOLUTION", &cfg.resolution);
     }
     // "auto" is the runtime's own choice (DLSS when its files are there): not a value the runtime's option takes.
-    if !cfg.upscaler.trim().eq_ignore_ascii_case("auto") {
+    // When Frame Generation or Ray Reconstruction is enabled and upscaler is "auto",
+    // explicitly resolve to "dlss" so a stale `upscaler = off` in settings.ini cannot
+    // leave the title on TAAU (where DLSS-G gets no inputs).
+    let upscaler_trimmed = cfg.upscaler.trim();
+    if upscaler_trimmed.eq_ignore_ascii_case("auto") {
+        if cfg.frame_generation != "off" || cfg.dlss_rr {
+            cmd.env("LARP_UPSCALER", "dlss");
+        }
+    } else {
         cmd.env("LARP_UPSCALER", &cfg.upscaler);
     }
-    // (Hustler Native switches DLSS and Streamline on by itself when NVIDIA's files are beside it.)
     if cfg.upscaler_scale != "default" {
         let scale_val = match cfg.upscaler_scale.trim().to_ascii_lowercase().replace('_', " ").as_str() {
             "native" | "dlaa" => "1.0".to_string(),
@@ -1280,13 +1242,13 @@ fn apply_env(cmd: &mut Command, cfg: &AppConfig, for_play: bool) {
     if !cfg.custom_env.contains("LARP_MIP_BIAS=") {
         cmd.env("LARP_MIP_BIAS", "auto-soft");
     }
-    if cfg.dlss_rr {
+    if cfg.dlss_rr && !upscaler_trimmed.eq_ignore_ascii_case("off") {
         cmd.env("LARP_RR", "1");
     }
     if cfg.diagnostics {
         cmd.env("LARP_DIAG", "1");
     }
-    if cfg.dlss_nr {
+    if cfg.dlss_nr && !upscaler_trimmed.eq_ignore_ascii_case("off") {
         cmd.env("LARP_NEURAL_RENDERING", "1");
         if cfg.dlss_nr_scale != "100%" && !cfg.dlss_nr_scale.trim().is_empty() {
             cmd.env("LARP_NEURAL_RENDERING_SCALE", cfg.dlss_nr_scale.trim());
@@ -1728,185 +1690,6 @@ pub fn ensure_windows_runtime_deps(cfg: &AppConfig, exe: &Path, tx: &Sender<LogE
 
 /// Starts the game through the layer and waits for it to end.
 /// Takes a deduplicated pre-play save backup when enabled, rotates logs, supports F10
-/// Runs `shadermaker.exe` (and `hustler.exe pc-program` if `larp.exe` is missing)
-/// for the Hustler Native engine, streaming live stdout/stderr progress to `tx`.
-pub fn run_shadermaker(
-    cfg: &AppConfig,
-    running: &RunningChild,
-    tx: &Sender<LogEntry>,
-) -> Result<(), String> {
-    let runner_dir = cfg.runner_dir();
-    let maker = runner_dir.join("shadermaker.exe");
-    if !maker.is_file() {
-        return Err(format!(
-            "shadermaker.exe not found in {}. Reinstall or update the Hustler Beta package.",
-            runner_dir.display()
-        ));
-    }
-    if cfg.game_dir.as_os_str().is_empty() || !cfg.game_dir.is_dir() {
-        return Err("No valid game folder configured. Select your game folder in Setup first.".to_string());
-    }
-    let game_exe = cfg.game_dir.join("game_scarlett_master.exe");
-    if !game_exe.is_file() {
-        return Err(format!(
-            "game_scarlett_master.exe not found in {}.",
-            cfg.game_dir.display()
-        ));
-    }
-    let shaders_rpf = cfg.game_dir.join("shaders.rpf");
-    if !shaders_rpf.is_file() {
-        return Err(format!(
-            "shaders.rpf not found in {} (game folder appears incomplete).",
-            cfg.game_dir.display()
-        ));
-    }
-
-    let cache_dir = cfg.effective_cache_dir();
-    let _ = std::fs::create_dir_all(&cache_dir);
-
-    let stream_tool = |mut cmd: Command, label: &str| -> Result<(), String> {
-        cmd.current_dir(&runner_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply_no_window(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start {label}: {e}"))?;
-        let out = child.stdout.take();
-        let err = child.stderr.take();
-        *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-
-        let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let spawn_reader = |stream: Option<Box<dyn Read + Send>>, kind: LogKind, tx: Sender<LogEntry>, tail: Arc<Mutex<Vec<String>>>| {
-            std::thread::spawn(move || {
-                let Some(mut r) = stream else { return };
-                let mut buf = [0u8; 4096];
-                let mut pending = String::new();
-                while let Ok(n) = r.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let chunk = String::from_utf8_lossy(&buf[..n]);
-                    for ch in chunk.chars() {
-                        if ch == '\n' || ch == '\r' {
-                            let line = pending.trim().to_string();
-                            pending.clear();
-                            if !line.is_empty() {
-                                push_log(&tx, kind, line.clone());
-                                let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
-                                t.push(line);
-                                if t.len() > 8 {
-                                    t.remove(0);
-                                }
-                            }
-                        } else {
-                            pending.push(ch);
-                        }
-                    }
-                }
-                let line = pending.trim().to_string();
-                if !line.is_empty() {
-                    push_log(&tx, kind, line.clone());
-                    let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
-                    t.push(line);
-                    if t.len() > 8 {
-                        t.remove(0);
-                    }
-                }
-            })
-        };
-
-        let t1 = spawn_reader(out.map(|s| Box::new(s) as Box<dyn Read + Send>), LogKind::Setup, tx.clone(), tail.clone());
-        let t2 = spawn_reader(err.map(|s| Box::new(s) as Box<dyn Read + Send>), LogKind::Setup, tx.clone(), tail.clone());
-
-        let status = loop {
-            let mut guard = running.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(c) = guard.as_mut() else {
-                drop(guard);
-                let _ = t1.join();
-                let _ = t2.join();
-                return Err(format!("{label} was cancelled."));
-            };
-            match c.try_wait() {
-                Ok(Some(st)) => {
-                    *guard = None;
-                    break st;
-                }
-                Ok(None) => {
-                    drop(guard);
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                }
-                Err(e) => {
-                    *guard = None;
-                    drop(guard);
-                    let _ = t1.join();
-                    let _ = t2.join();
-                    return Err(format!("Failed waiting for {label}: {e}"));
-                }
-            }
-        };
-        let _ = t1.join();
-        let _ = t2.join();
-
-        if !status.success() {
-            let last = tail.lock().unwrap_or_else(|e| e.into_inner()).join(" | ");
-            let code = status.code().map_or_else(|| "unknown".to_string(), |c| c.to_string());
-            return Err(if last.is_empty() {
-                format!("{label} failed with exit code {code}.")
-            } else {
-                format!("{label} failed (exit code {code}): {last}")
-            });
-        }
-        Ok(())
-    };
-
-    // 1. Build PC program (larp.exe) if missing and hustler.exe is present.
-    let hustler_exe = runner_dir.join("hustler.exe");
-    let larp_exe = runner_dir.join("larp.exe");
-    if hustler_exe.is_file() && !larp_exe.is_file() {
-        push_log(tx, LogKind::Setup, "Hustler setup: generating PC program (larp.exe)...");
-        let mut cmd = Command::new(&hustler_exe);
-        cmd.arg("pc-program")
-            .arg(&game_exe)
-            .arg(&larp_exe)
-            .arg("d137");
-        stream_tool(cmd, "hustler.exe pc-program")?;
-    }
-
-    // 2. Run shadermaker.exe to generate render.pack.
-    let render_pack = runner_dir.join("render.pack");
-    if !render_pack.is_file() {
-        push_log(
-            tx,
-            LogKind::Setup,
-            format!("Hustler setup: running shadermaker.exe to build {}...", render_pack.display()),
-        );
-        let mut cmd = Command::new(&maker);
-        cmd.arg("make")
-            .arg(&cfg.game_dir)
-            .arg(&render_pack)
-            .arg("--cache")
-            .arg(&cache_dir);
-        stream_tool(cmd, "shadermaker.exe")?;
-        if !render_pack.is_file() {
-            return Err(format!(
-                "shadermaker.exe exited cleanly, but {} was not created.",
-                render_pack.display()
-            ));
-        }
-    }
-
-    if !runner_dir.join("render.pipelines").is_file() {
-        push_log(
-            tx,
-            LogKind::Setup,
-            "Note: render.pipelines is not bundled; Hustler will collect pipelines automatically on first run.",
-        );
-    }
-    push_log(tx, LogKind::Setup, "Hustler shader setup complete (render.pack ready).");
-    Ok(())
-}
-
 /// Restart-to-Apply (`exit code 82`), and sends a `CrashReport` if the session failed.
 pub fn launch_game(
     cfg: AppConfig,
@@ -1914,22 +1697,6 @@ pub fn launch_game(
     tx: Sender<LogEntry>,
     crash_tx: Sender<Option<CrashReport>>,
 ) {
-    let is_hustler = cfg.is_hustler();
-    let runner_dir = cfg.runner_dir();
-    if is_hustler {
-        if !cfg.game_found() {
-            return push_log(&tx, LogKind::Error, "No game executable found in the selected game folder; set it in Setup.");
-        }
-        let needs_pack = !runner_dir.join("render.pack").is_file();
-        let needs_larp = runner_dir.join("hustler.exe").is_file() && !runner_dir.join("larp.exe").is_file();
-        if needs_pack || needs_larp {
-            push_log(&tx, LogKind::Setup, "Hustler Native setup missing — running automatic shader setup before launch...");
-            if let Err(e) = run_shadermaker(&cfg, &running, &tx) {
-                return push_log(&tx, LogKind::Error, format!("Hustler setup failed: {e}"));
-            }
-        }
-    }
-
     let exe = cfg.larp_exe();
     if !exe.exists() {
         return push_log(&tx, LogKind::Error, "Compatibility layer is not installed yet.");
@@ -1948,16 +1715,7 @@ pub fn launch_game(
     write_options(&cfg);
     prepare_wine_prefix(&cfg, &tx);
 
-    let mut args = if is_hustler {
-        let mut a = Vec::new();
-        if !cfg.intro {
-            a.push("-skipToIIS".to_string());
-        }
-        for tok in cfg.custom_args.split_whitespace() {
-            a.push(tok.to_string());
-        }
-        a
-    } else {
+    let mut args = {
         let mut a = vec!["run".to_string(), to_wine_path(&cfg.game_exe()), "--execute".to_string()];
         if cfg.profile == Profile::S {
             a.extend(["--console".to_string(), "series-s".to_string()]);
@@ -2600,10 +2358,7 @@ fn extract_and_swap_in_dir(zip_path: &Path, current_exe: &Path, exe_dir: &Path, 
             cleanup_stage(&new_launcher_path, &stage_dir);
             format!("Cannot flush {}: {e}", target.display())
         })?;
-        if fname.eq_ignore_ascii_case("infinite.exe")
-            || fname.eq_ignore_ascii_case("larp.exe")
-            || fname.eq_ignore_ascii_case("hustler.exe")
-        {
+        if fname.eq_ignore_ascii_case("infinite.exe") || fname.eq_ignore_ascii_case("larp.exe") {
             got_runner = true;
         }
     }
@@ -2612,7 +2367,7 @@ fn extract_and_swap_in_dir(zip_path: &Path, current_exe: &Path, exe_dir: &Path, 
         cleanup_stage(&new_launcher_path, &stage_dir);
         return Err(format!(
             "{asset_name} is missing {} (all-in-one update aborted)",
-            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe or hustler.exe" }
+            if !got_launcher { "infinite-launcher.exe" } else { "infinite.exe" }
         ));
     }
 
@@ -2647,26 +2402,11 @@ fn extract_and_swap_in_dir(zip_path: &Path, current_exe: &Path, exe_dir: &Path, 
         let _ = std::fs::remove_dir_all(&stage_dir);
     };
 
-    // 4. Clean up stale files from the opposite engine so switching LARP <-> Hustler is clean.
-    let staged_is_hustler = stage_dir.join("hustler.exe").is_file();
-    let staged_is_larp = stage_dir.join("infinite.exe").is_file();
-    if staged_is_hustler && !staged_is_larp {
-        for stale in ["infinite.exe"] {
-            let p = exe_dir.join(stale);
-            if p.is_file() {
-                let _ = remove_file_retry(&p);
-            }
-        }
-        let stale_sr = exe_dir.join("shader-replace");
-        if stale_sr.is_dir() {
-            let _ = std::fs::remove_dir_all(&stale_sr);
-        }
-    } else if staged_is_larp && !staged_is_hustler {
-        for stale in ["hustler.exe", "hustler_game.dll", "shadermaker.exe"] {
-            let p = exe_dir.join(stale);
-            if p.is_file() {
-                let _ = remove_file_retry(&p);
-            }
+    // 4. Clean up any legacy Hustler files beside the launcher.
+    for stale in ["hustler.exe", "hustler_game.dll", "shadermaker.exe"] {
+        let p = exe_dir.join(stale);
+        if p.is_file() {
+            let _ = remove_file_retry(&p);
         }
     }
 

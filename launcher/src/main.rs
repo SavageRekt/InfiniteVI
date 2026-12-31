@@ -52,13 +52,7 @@ fn main() -> eframe::Result<()> {
         profile_override,
     };
 
-    let initial_cfg = config::AppConfig::load();
-    let channel_lbl = if initial_cfg.beta_channel { "Beta" } else { "Stable" };
-    let engine_lbl = initial_cfg.active_engine();
-    let title = format!(
-        "Infinite v{} [{channel_lbl} \u{2022} {engine_lbl}]",
-        env!("CARGO_PKG_VERSION")
-    );
+    let title = format!("Infinite v{}", env!("CARGO_PKG_VERSION"));
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 740.0])
         .with_min_inner_size([920.0, 600.0])
