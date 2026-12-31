@@ -2071,6 +2071,28 @@ fn streamline_frame(
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
     }
+    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
+    const POST_REARM_GRACE: u32 = 5;
+    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
+    let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
+    let rearm = |requested, grace| {
+        SL_PRESENTS.store(0, Relaxed);
+        SKIP_PREVIOUS.store(true, Relaxed);
+        let result = crate::streamline::dlssg_rearm(requested);
+        // Only allow estimated presentations after a successful off call.
+        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
+        result
+    };
+    // Enable DLSS-G before slSetTagForFrame so Streamline sees the active
+    // options when tagging this frame's depth, motion vectors, and HUDless.
+    let pre_active = if !focus_regained {
+        let Some(active) = crate::streamline::dlssg(true, count) else {
+            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+        };
+        Some(active)
+    } else {
+        None
+    };
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
@@ -2216,19 +2238,9 @@ fn streamline_frame(
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
-    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
-    const POST_REARM_GRACE: u32 = 5;
-    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
-    let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
-    let rearm = |requested, grace| {
-        SL_PRESENTS.store(0, Relaxed);
-        SKIP_PREVIOUS.store(true, Relaxed);
-        let result = crate::streamline::dlssg_rearm(requested);
-        // Only allow estimated presentations after a successful off call.
-        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
-        result
-    };
-    let active_count = if focus_regained {
+    let active_count = if let Some(active) = pre_active {
+        active
+    } else {
         let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
             // Focus recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
@@ -2245,11 +2257,6 @@ fn streamline_frame(
             "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
         );
         rearmed
-    } else {
-        let Some(active) = crate::streamline::dlssg(true, count) else {
-            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
-        };
-        active
     };
     SL_WAS_ON.store(true, Relaxed);
     if active_count != count {
@@ -2316,9 +2323,9 @@ fn streamline_frame(
     static STUCK: AtomicU32 = AtomicU32::new(0);
     static TRIES: AtomicU32 = AtomicU32::new(0);
     static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
-    const SL_STUCK_AFTER: u32 = 90;
+    const SL_STUCK_AFTER: u32 = 30;
     const SL_STUCK_TRIES: u32 = 3;
-    const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+    const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
     if focus_regained || presented >= 2 {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
